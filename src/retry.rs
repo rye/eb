@@ -275,7 +275,7 @@ impl<B> RetryPolicy<B> {
 	/// Remove the attempt limit, keeping any time limit.
 	///
 	/// The policy then retries until the operation succeeds, the predicate rejects an error, the strategy stops, or the
-	/// [time limit](Self::max_elapsed) runs out.
+	/// [time limit](Self::max_elapsed) runs out. The `eb` command-line tool works this way unless given `-x`.
 	pub fn unlimited(mut self) -> Self {
 		self.max_attempts = None;
 		self
