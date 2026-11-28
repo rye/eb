@@ -25,6 +25,12 @@ pub(crate) fn app() -> clap::Command {
 				.help("uses a fixed slot, such as 500ms, 1.5s or 1m, instead of a measured one"),
 		)
 		.arg(
+			Arg::new("sync-slots")
+				.long("sync-slots")
+				.action(clap::ArgAction::SetTrue)
+				.help("measures each wait from the start of the failed attempt, not its end"),
+		)
+		.arg(
 			// Once the program is seen, every remaining token belongs to it.
 			Arg::new("command")
 				.num_args(1..)
@@ -44,6 +50,11 @@ pub(crate) fn command(arg_matches: &clap::ArgMatches) -> Option<Command> {
 /// The fixed slot given with `-i`, if any. Without one, the slot is measured from the command's runtimes.
 pub(crate) fn slot_time(arg_matches: &clap::ArgMatches) -> Option<Duration> {
 	arg_matches.get_one::<Duration>("slot-time").copied()
+}
+
+/// Whether `--sync-slots` was given: subtract each failed attempt's runtime from the wait that follows it.
+pub(crate) fn sync_slots(arg_matches: &clap::ArgMatches) -> bool {
+	arg_matches.get_flag("sync-slots")
 }
 
 /// Parses a duration such as `500ms`, `1.5s` or `1m`. A bare number is seconds.
@@ -217,6 +228,22 @@ mod slot_time {
 		assert_eq!(slot_time(&matches), None);
 		let command = super::command(&matches).unwrap();
 		assert_eq!(command.get_args().collect::<Vec<_>>(), ["-i", "5"]);
+	}
+}
+
+#[cfg(test)]
+mod sync_slots {
+	use super::{sync_slots, t_matches_from};
+
+	#[test]
+	fn off_by_default() {
+		assert!(!sync_slots(&t_matches_from(&["eb", "cmd"])));
+	}
+
+	#[test]
+	fn on_before_the_command_only() {
+		assert!(sync_slots(&t_matches_from(&["eb", "--sync-slots", "cmd"])));
+		assert!(!sync_slots(&t_matches_from(&["eb", "cmd", "--sync-slots"])));
 	}
 }
 

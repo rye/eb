@@ -119,6 +119,22 @@ mod execution {
 	}
 
 	#[test]
+	fn synchronized_slots_retry_and_exhaust() {
+		for (timing, mode, code) in [("0s", "3", 0), ("0s", "never", 7), ("1ms", "3", 0)] {
+			let fixture = Fixture::new(mode);
+			let mut command = eb_with_default_timing();
+			command.args(["-i", timing, "--sync-slots", "-x", "3"]);
+			fixture.command(command).assert().code(code);
+			fixture.assert_count(3);
+		}
+		let fixture = Fixture::new("3");
+		let mut command = eb_with_default_timing();
+		command.arg("--sync-slots");
+		fixture.command(command).assert().success();
+		fixture.assert_count(3);
+	}
+
+	#[test]
 	fn exhausted_limit_returns_last_child_code() {
 		let fixture = Fixture::new("never");
 		let mut command = eb();
@@ -182,6 +198,7 @@ mod execution {
 				"--help",
 				"--slot-time",
 				"2s",
+				"--sync-slots",
 				"--",
 				"'quoted'",
 				"λ",
@@ -190,7 +207,8 @@ mod execution {
 			.success()
 			.stdout(contains("attempt 1\n"));
 		fixture.assert_count(1);
-		fixture
-			.assert_arguments("hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n--\n'quoted'\nλ\n");
+		fixture.assert_arguments(
+			"hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n--sync-slots\n--\n'quoted'\nλ\n",
+		);
 	}
 }
