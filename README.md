@@ -40,6 +40,10 @@ with any other status, `eb` waits and runs it again.
 
 - **`--discrete`** waits a whole number of slots, as Ethernet does, instead of any time in the window.
 
+- **`--stop-on <code>`** stops retrying when the command exits with status `code`, and exits with that status, for
+  failures that trying again will not fix. List several statuses with commas, repeat the option, or both:
+  `--stop-on 2,64 --stop-on 126`.
+
 - **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. All of `eb`'s options
   go before the command: everything after the command's name is passed to it unchanged, so `eb make -i 5` passes
   `-i 5` to `make`, and `eb make --help` shows `make`'s help, not `eb`'s.
@@ -52,8 +56,10 @@ The command's standard input, output and error are those of `eb` itself.
 | --- | --- |
 | The command succeeded | 0 |
 | `-x` attempts ran and the last one failed | the last attempt's exit status |
+| The command exited with a `--stop-on` status | that status |
 | The command was killed by a signal | 1, with an error message; `eb` does not retry |
 | No command, or an invalid `-x` | 1, with an error message |
+| An invalid `-i` or `--stop-on` value | 2, with an error message |
 | The command could not be started, for example because it does not exist | 101 (`eb` panics) |
 
 On Windows, an exit status that does not fit in 0–255 is reported as 1.
