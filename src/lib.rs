@@ -313,3 +313,9 @@ pub use retry::{
 	AsyncBorrowingRetry, AsyncRetry, BlockingRetry, Decision, RetryError, RetryPolicy, Retryable,
 	StopReason,
 };
+
+// Compile the README's Rust examples as doctests so they stay correct. They assume the `tokio` feature, as the README
+// tells library users to enable it.
+#[doc = include_str!("../README.md")]
+#[cfg(all(doctest, feature = "tokio"))]
+pub struct ReadmeDoctests;

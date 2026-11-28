@@ -77,6 +77,70 @@ is adapted from the collision backoff in Ethernet (IEEE 802.3).
 $ cargo install eb --features simple_logger
 ```
 
+## Using the library
+
+The library retries any async or blocking operation that returns a `Result`, with any error type. Add it without the
+command-line tool's dependencies. If you use Tokio, also enable the `tokio` feature, so that `eb` can wait between
+attempts with Tokio's timer:
+
+```toml
+[dependencies]
+eb = { version = "0.6", default-features = false, features = ["tokio"] }
+```
+
+```rust
+use eb::{RetryError, RetryPolicy};
+use core::{num::NonZero, time::Duration};
+use std::io;
+
+// Stands in for any async operation that can fail, such as an HTTP request.
+async fn fetch(url: &str) -> io::Result<String> {
+    Ok(format!("the contents of {url}"))
+}
+
+async fn fetch_with_retries(url: &str) -> Result<String, RetryError<io::Error>> {
+    RetryPolicy::new()
+        // Make at most five attempts in total, and stop retrying after a minute.
+        .max_attempts(NonZero::new(5).unwrap())
+        .max_elapsed(Duration::from_secs(60))
+        // Note the `||`: `eb` calls this closure to get a new future for every attempt.
+        .retry_async(|| fetch(url))
+        .run()
+        .await
+}
+```
+
+`eb` takes a closure, `|| fetch(url)`, rather than the future that `fetch(url)` returns. A future runs only once, so to
+retry, `eb` needs a way to make a new one for each attempt. The result is the first successful value, or, once `eb`
+gives up, a `RetryError` holding the last attempt's error.
+
+By default, a policy allows three attempts, waiting a random time of up to 1 second after the first failure and up to 3
+seconds after the second. Without the `tokio` feature, pass your runtime's sleep function to `.sleep_with(..)`.
+
+Blocking operations work the same way, with `retry_blocking` and a `run` that needs no `.await`:
+
+```rust
+use eb::{RetryError, RetryPolicy};
+use std::{io, net::TcpStream};
+
+fn connect() -> Result<TcpStream, RetryError<io::Error>> {
+    RetryPolicy::new()
+        .retry_blocking(|| TcpStream::connect("example.com:80"))
+        // Only retry errors that might go away on their own.
+        .retry_while(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+        // Report each failure before waiting.
+        .before_wait(|error, _, delay| eprintln!("{error}; retrying in {delay:?}"))
+        .run()
+}
+```
+
+You can also change how long `eb` waits: a different time scale, waits that follow how long the operation takes to
+fail, a largest delay, the same wait every time, or a strategy of your own. Hooks let you run code, such as logging,
+before and after each attempt, before each wait, and before each retry.
+
+The [API documentation](https://docs.rs/eb) explains every option, states the exact retry rules and backoff formula, and
+compares `eb`'s backoff with those of Ethernet, AWS and gRPC.
+
 ## Cargo features
 
 | Feature | Default | Effect |
