@@ -50,9 +50,14 @@
 //!
 //!    2. The [strategy](crate::backoff::Backoff) returns no delay: [`BackoffStopped`](StopReason::BackoffStopped).
 //!
+//!    3. The [time limit](RetryPolicy::max_elapsed) has been reached, or the delay is longer than what is left of it:
+//!       [`MaxElapsed`](StopReason::MaxElapsed).
+//!
 //! 4. Wait for the delay.
 //!
-//! 5. Go back to step 1.
+//! 5. Check the time limit again. Stop if it has run out, rather than starting an attempt after the deadline.
+//!
+//! 6. Go back to step 1.
 //!
 //! When retrying stops, `run` returns a [`RetryError`] holding the error from the last attempt, how many attempts ran
 //! and why it stopped.
@@ -63,6 +68,9 @@
 //!
 //! - In step 3.1, the strategy is not consulted, so an [adaptive](crate::backoff::Exponential::adaptive) slot does not
 //!   include the runtime of an attempt that will not be retried.
+//!
+//! - The check in step 5 can stop retrying after the strategy chose a delay, if the wait took longer than planned. The
+//!   [`RetryError::reason`] is then [`MaxElapsed`](StopReason::MaxElapsed).
 //!
 //! - Everything except the attempts and the waits happens synchronously, on the thread that calls `run`.
 //!
@@ -75,6 +83,18 @@
 //! Without a limit ([`RetryPolicy::unlimited`]), retrying stops anyway after the 4,294,967,295th (`u32::MAX`th)
 //! failure, with [`MaxAttempts`](StopReason::MaxAttempts), so that attempt numbers never overflow. With any realistic
 //! delay, that is far beyond the lifetime of the program.
+//!
+//! # Time limits and timeouts
+//!
+//! A [time limit](RetryPolicy::max_elapsed) bounds the wall-clock time of the whole run: attempts and waits together,
+//! measured from the start of the first attempt. `eb` checks it only between attempts. It never interrupts an attempt
+//! that is running, and it does not shorten a delay to fit: when the delay is longer than the time left, `eb` stops
+//! right away, instead of waiting until the deadline and failing then. The first attempt always runs, even with a zero
+//! limit.
+//!
+//! Because a running attempt is never interrupted, a run can overrun its time limit by up to one attempt's runtime. An
+//! attempt that never finishes, such as a request to a server that stopped responding, keeps the run waiting forever.
+//! To bound each attempt, give the operation its own timeout, such as a connect or read timeout on a socket.
 //!
 //! # Waiting between attempts
 //!
@@ -90,7 +110,7 @@ use crate::backoff::{Attempt, Backoff, Exponential, Random};
 use core::{marker::PhantomData, num::NonZeroU32, time::Duration};
 use std::time::Instant;
 
-/// A reusable retry policy: a backoff strategy plus a limit on how long to keep trying.
+/// A reusable retry policy: a backoff strategy plus limits on how long to keep trying.
 ///
 /// A policy says nothing about the operation it will retry, so one policy can serve many operations with different
 /// success and error types. It is cheap to clone, can be shared between threads (when `B` is `Send + Sync`), and can be
@@ -106,6 +126,7 @@ use std::time::Instant;
 /// | --- | --- | --- |
 /// | Strategy | [`Exponential`] with one-second slots | [`backoff`](Self::backoff), [`constant_wait`](Self::constant_wait) |
 /// | Attempt limit | 3 | [`max_attempts`](Self::max_attempts), [`unlimited`](Self::unlimited) |
+/// | Time limit | none | [`max_elapsed`](Self::max_elapsed) |
 ///
 /// With these defaults, a failing operation is tried three times, waiting up to 1 s after the first failure and up to 3
 /// s after the second: at most 4 s of waiting, and 2 s on average.
@@ -123,7 +144,8 @@ use std::time::Instant;
 /// // Defined once, used for every request.
 /// let policy = RetryPolicy::new()
 ///     .backoff(Exponential::new(Duration::from_millis(200)))
-///     .max_attempts(NonZero::new(5).unwrap());
+///     .max_attempts(NonZero::new(5).unwrap())
+///     .max_elapsed(Duration::from_secs(30));
 ///
 /// let parsed: Result<u16, _> = policy.retry_blocking(|| "8080".parse()).run();
 /// assert_eq!(parsed.unwrap(), 8080);
@@ -133,6 +155,7 @@ use std::time::Instant;
 pub struct RetryPolicy<B = Exponential> {
 	backoff: B,
 	max_attempts: Option<NonZeroU32>,
+	max_elapsed: Option<Duration>,
 }
 
 impl Default for RetryPolicy {
@@ -143,19 +166,21 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-	/// Create the default policy: at most three attempts, with [`Exponential`] backoff from one-second slots.
+	/// Create the default policy: at most three attempts, with [`Exponential`] backoff from one-second slots, and no
+	/// time limit.
 	///
 	/// See [Defaults](RetryPolicy#defaults).
 	pub fn new() -> Self {
 		Self {
 			backoff: Exponential::default(),
 			max_attempts: NonZeroU32::new(3),
+			max_elapsed: None,
 		}
 	}
 }
 
 impl<B> RetryPolicy<B> {
-	/// Use a different backoff strategy, keeping the attempt limit.
+	/// Use a different backoff strategy, keeping the attempt and time limits.
 	///
 	/// Any [`Backoff`] that is also `Clone` can be used to retry operations. See the [`backoff`](crate::backoff) module
 	/// for the strategies `eb` provides.
@@ -172,6 +197,7 @@ impl<B> RetryPolicy<B> {
 		RetryPolicy {
 			backoff,
 			max_attempts: self.max_attempts,
+			max_elapsed: self.max_elapsed,
 		}
 	}
 
@@ -220,11 +246,47 @@ impl<B> RetryPolicy<B> {
 		self
 	}
 
-	/// Remove the attempt limit.
+	/// Remove the attempt limit, keeping any time limit.
 	///
-	/// The policy then retries until the operation succeeds or the strategy stops.
+	/// The policy then retries until the operation succeeds, the strategy stops, or the [time limit](Self::max_elapsed)
+	/// runs out.
 	pub fn unlimited(mut self) -> Self {
 		self.max_attempts = None;
+		self
+	}
+
+	/// Stop retrying once `total` wall-clock time has passed since the first attempt started.
+	///
+	/// The time limit covers attempts and waits. It is checked between attempts, never during one:
+	///
+	/// - The first attempt always runs, even with a zero limit.
+	///
+	/// - If the next delay is longer than the time left, retrying stops immediately, rather than waiting until the
+	///   deadline.
+	///
+	/// - The limit is checked again after the wait, so an oversleeping timer cannot start an attempt after the
+	///   deadline.
+	///
+	/// When the limit stops retrying, the result is the error from the last attempt that ran, with
+	/// [`StopReason::MaxElapsed`]. A running attempt can still take the run past its limit; see [Time limits and
+	/// timeouts](self#time-limits-and-timeouts) for how to bound each attempt.
+	///
+	/// ```
+	/// use eb::{RetryPolicy, StopReason};
+	/// use core::time::Duration;
+	///
+	/// // A 10 ms limit cannot fit a one-second delay, so `eb` stops without waiting.
+	/// let error = RetryPolicy::new()
+	///     .constant_wait(Duration::from_secs(1))
+	///     .max_elapsed(Duration::from_millis(10))
+	///     .retry_blocking(|| Err::<(), _>("unavailable"))
+	///     .run()
+	///     .unwrap_err();
+	/// assert_eq!(error.reason, StopReason::MaxElapsed);
+	/// assert_eq!(error.attempts, 1);
+	/// ```
+	pub fn max_elapsed(mut self, total: Duration) -> Self {
+		self.max_elapsed = Some(total);
 		self
 	}
 }
@@ -302,7 +364,7 @@ impl BlockingSleep for DefaultSleep {
 /// Why retrying stopped and `run` returned an error.
 ///
 /// Found in [`RetryError::reason`]. When several reasons apply at once, the one listed first in [The retry
-/// loop](self#the-retry-loop) wins: the attempt limit, then the strategy.
+/// loop](self#the-retry-loop) wins: the attempt limit, then the strategy, then the time limit.
 ///
 /// This enum is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +373,8 @@ pub enum StopReason {
 	/// The attempt that failed was the last one allowed by [`RetryPolicy::max_attempts`], or the `u32::MAX`th attempt
 	/// of an [unlimited](RetryPolicy::unlimited) policy.
 	MaxAttempts,
+	/// The [time limit](RetryPolicy::max_elapsed) ran out, or the next delay would not have fit in what was left of it.
+	MaxElapsed,
 	/// The [strategy](crate::backoff::Backoff::next_delay) returned `None`.
 	BackoffStopped,
 }
@@ -474,7 +538,14 @@ impl State {
 // What a runner should do after an attempt.
 enum Next<T, E> {
 	Done(Result<T, RetryError<E>>),
-	Wait(Duration),
+	Wait(Pending<E>),
+}
+
+// A retry that is waiting to start. The error is kept so it can be returned if the time limit runs out first.
+struct Pending<E> {
+	error: E,
+	delay: Duration,
+	last_runtime: Duration,
 }
 
 // The decision machine shared by every runner. Only the attempt and the wait differ between them.
@@ -489,7 +560,11 @@ where
 			Err(error) => error,
 		};
 		match self.decide(state, &attempt) {
-			Ok(delay) => Next::Wait(delay),
+			Ok(delay) => Next::Wait(Pending {
+				error,
+				delay,
+				last_runtime: attempt.runtime,
+			}),
 			Err(reason) => Next::Done(Err(Self::give_up(state, error, attempt.runtime, reason))),
 		}
 	}
@@ -503,11 +578,36 @@ where
 		{
 			return Err(StopReason::MaxAttempts);
 		}
+		let Some(delay) = self.policy.backoff.next_delay(attempt, &mut self.random) else {
+			return Err(StopReason::BackoffStopped);
+		};
+		if self.out_of_time(state, delay) {
+			return Err(StopReason::MaxElapsed);
+		}
+		Ok(delay)
+	}
+
+	// Whether waiting `delay` and then starting another attempt would break the time limit.
+	fn out_of_time(&self, state: &State, delay: Duration) -> bool {
+		let elapsed = state.start.elapsed();
 		self
 			.policy
-			.backoff
-			.next_delay(attempt, &mut self.random)
-			.ok_or(StopReason::BackoffStopped)
+			.max_elapsed
+			.is_some_and(|limit| elapsed >= limit || delay > limit.saturating_sub(elapsed))
+	}
+
+	// After the wait: check the time limit a last time before the next attempt.
+	fn resume(&self, state: &mut State, pending: Pending<E>) -> Result<(), RetryError<E>> {
+		if self.out_of_time(state, Duration::ZERO) {
+			return Err(Self::give_up(
+				state,
+				pending.error,
+				pending.last_runtime,
+				StopReason::MaxElapsed,
+			));
+		}
+		state.number += 1;
+		Ok(())
 	}
 
 	fn give_up(state: &State, error: E, last_runtime: Duration, reason: StopReason) -> RetryError<E> {
@@ -561,9 +661,9 @@ impl<B, F, T, E, S> BlockingRetry<B, F, T, E, S> {
 			let result = op();
 			match core.finish(&state, started, result) {
 				Next::Done(result) => return result,
-				Next::Wait(delay) => {
-					core.sleep.sleep(delay);
-					state.number += 1;
+				Next::Wait(pending) => {
+					core.sleep.sleep(pending.delay);
+					core.resume(&mut state, pending)?;
 				}
 			}
 		}
@@ -657,6 +757,80 @@ mod tests {
 		assert_eq!(
 			stop(RetryPolicy::new().backoff(never()).max_attempts(n(1))),
 			(1, StopReason::MaxAttempts)
+		);
+		let e = quick()
+			.max_elapsed(Duration::ZERO)
+			.retry_blocking(|| Err::<(), _>(7))
+			.run()
+			.unwrap_err();
+		assert_eq!((e.attempts, e.reason), (1, StopReason::MaxElapsed));
+		assert_eq!(
+			stop(
+				RetryPolicy::new()
+					.unlimited()
+					.backoff(never())
+					.max_elapsed(Duration::ZERO)
+			),
+			(1, StopReason::BackoffStopped)
+		);
+	}
+
+	#[test]
+	fn time_limit_rejects_wait_and_includes_runtime() {
+		let mut sleeps = Vec::new();
+		let e = RetryPolicy::new()
+			.constant_wait(Duration::from_secs(1))
+			.max_elapsed(Duration::from_millis(1))
+			.retry_blocking(|| Err::<(), _>("last"))
+			.sleep_with(|d| sleeps.push(d))
+			.run()
+			.unwrap_err();
+		assert_eq!(e.reason, StopReason::MaxElapsed);
+		assert_eq!(sleeps, []);
+		let e = quick()
+			.max_elapsed(Duration::from_millis(1))
+			.retry_blocking(|| {
+				std::thread::sleep(Duration::from_millis(2));
+				Err::<(), _>(())
+			})
+			.run()
+			.unwrap_err();
+		assert_eq!(e.reason, StopReason::MaxElapsed);
+		assert!(e.elapsed >= Duration::from_millis(2));
+		assert!(e.last_runtime >= Duration::from_millis(2));
+		assert_eq!(
+			quick()
+				.max_elapsed(Duration::ZERO)
+				.retry_blocking(|| Ok::<_, ()>(9))
+				.run()
+				.unwrap(),
+			9
+		);
+	}
+
+	#[test]
+	fn time_limit_rechecked_after_a_slow_sleep() {
+		let (mut calls, mut sleeps) = (0, 0);
+		let e = quick()
+			.max_elapsed(Duration::from_millis(10))
+			.retry_blocking(|| {
+				calls += 1;
+				if calls == 1 {
+					Err("retained")
+				} else {
+					Ok(42)
+				}
+			})
+			.sleep_with(|_| {
+				sleeps += 1;
+				std::thread::sleep(Duration::from_millis(30));
+			})
+			.run()
+			.unwrap_err();
+		assert_eq!((calls, sleeps), (1, 1));
+		assert_eq!(
+			(e.error, e.attempts, e.reason),
+			("retained", 1, StopReason::MaxElapsed)
 		);
 	}
 
