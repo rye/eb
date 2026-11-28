@@ -178,7 +178,7 @@ be bounded.
 
 By default, `eb` waits the entire chosen delay **after** the failed attempt. The
 [`between_starts()`](BackoffExt::between_starts) adapter instead subtracts that failed attempt's runtime, saturating at
-zero. The command-line tool does not offer it yet; see [issue #4][issue-4].
+zero. The command-line tool uses it when given `--sync-slots`.
 
 ```text
 sleep = max(delay - t_n, 0)
@@ -262,7 +262,6 @@ alone.
 [grpc]: https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md
 [tcp-rto]: https://www.rfc-editor.org/rfc/rfc6298
 [google]: https://docs.cloud.google.com/iam/docs/retry-strategy
-[issue-4]: https://github.com/rye/eb/issues/4
 
 ## Custom strategies and reproducible randomness
 
