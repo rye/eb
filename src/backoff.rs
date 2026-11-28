@@ -111,14 +111,15 @@ impl Random {
 
 	/// Return a number drawn uniformly from the half-open interval `[0, 1)`.
 	///
-	/// Multiply it by a window length to get continuous jitter.
+	/// Multiply it by a window length to get continuous jitter, as [`Jitter::Continuous`] does.
 	pub fn unit(&mut self) -> f64 {
 		self.0.random()
 	}
 
 	/// Return an integer drawn uniformly from `0..=max`, **including** `max`.
 	///
-	/// Every value in the range is equally likely; there is no modulo bias. Use it to pick a whole number of slots.
+	/// Every value in the range is equally likely; there is no modulo bias. [`Jitter::Discrete`] uses it to pick a
+	/// whole number of slots.
 	pub fn up_to(&mut self, max: u64) -> u64 {
 		self.0.random_range(0..=max)
 	}
@@ -201,13 +202,32 @@ pub trait Backoff {
 	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration>;
 }
 
+/// How [`Exponential`] picks a delay inside its window.
+///
+/// After failure `n`, the window is `W = slot * (2^k - 1)`, where `k = min(n, max_exponent)`. Both modes have the same
+/// mean, `W / 2`, so they spread retries out equally on average. They differ in shape: continuous jitter can choose any
+/// delay in the window, while discrete jitter chooses a whole number of slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Jitter {
+	/// Any delay in `[0, W)`, uniformly, rounded to the nearest nanosecond.
+	///
+	/// This is the default. It spreads competing clients out most evenly.
+	#[default]
+	Continuous,
+	/// A whole number of slots chosen uniformly from `0..=2^k - 1`, so the delay is one of `0, slot, 2 * slot, ..., W`.
+	///
+	/// This is the rule from IEEE 802.3 (Ethernet). Note that it can wait exactly zero: after the first failure, there
+	/// is a one-in-two chance of retrying immediately.
+	Discrete,
+}
+
 /// Exponential backoff with random jitter.
 ///
 /// After failure `n`, it picks a random delay from a window of `slot * (2^k - 1)`, where `k = min(n, max_exponent)`, so
 /// the window roughly doubles with every failure, until the exponent `k` reaches `max_exponent` (10 by default). With
 /// the defaults and a one-second slot, the window is 1 s after the first failure, 3 s after the second, 7 s after the
-/// third, and so on up to 1023 s (about 17 minutes) from the tenth failure onward. The delay is drawn uniformly from
-/// the window, so the average delay is half the window.
+/// third, and so on up to 1023 s (about 17 minutes) from the tenth failure onward. The average delay is half the
+/// window.
 ///
 /// The _slot_ is the unit of time the window is measured in. [`Exponential::new`] takes a fixed slot. Pick a duration
 /// on the scale of how long the failing resource usually takes to recover.
@@ -217,6 +237,7 @@ pub trait Backoff {
 /// | Setting | Default | Builder |
 /// | --- | --- | --- |
 /// | Slot | fixed, one second | [`new`](Self::new) |
+/// | Jitter | [`Jitter::Continuous`] | [`jitter`](Self::jitter) |
 /// | Largest exponent | 10 | [`max_exponent`](Self::max_exponent) |
 ///
 /// This strategy never stops on its own. Pair it with a limit on the number of attempts or on the total time.
@@ -239,6 +260,7 @@ pub trait Backoff {
 pub struct Exponential {
 	slot: Duration,
 	max_exponent: u32,
+	jitter: Jitter,
 }
 
 impl Default for Exponential {
@@ -249,13 +271,14 @@ impl Default for Exponential {
 }
 
 impl Exponential {
-	/// Create a strategy with a fixed `slot` and a largest exponent of 10.
+	/// Create a strategy with a fixed `slot`, continuous jitter and a largest exponent of 10.
 	///
 	/// A zero slot makes every delay zero.
 	pub fn new(slot: Duration) -> Self {
 		Self {
 			slot,
 			max_exponent: 10,
+			jitter: Jitter::Continuous,
 		}
 	}
 
@@ -270,6 +293,31 @@ impl Exponential {
 		self.max_exponent = max.min(52);
 		self
 	}
+
+	/// Choose how a delay is picked within the window. The default is [`Jitter::Continuous`].
+	pub fn jitter(mut self, jitter: Jitter) -> Self {
+		self.jitter = jitter;
+		self
+	}
+
+	/// The Ethernet (IEEE 802.3) backoff rule with the given fixed slot: discrete jitter and a largest exponent of 10.
+	///
+	/// Ethernet also gives up after sixteen attempts in total. That limit is not part of the strategy, so enforce it
+	/// wherever attempts are counted.
+	///
+	/// ```
+	/// use eb::backoff::{Attempt, Backoff, Exponential, Random};
+	/// use core::time::Duration;
+	///
+	/// let slot = Duration::from_nanos(51_200);
+	/// let mut strategy = Exponential::ieee_802_3(slot);
+	/// let first = Attempt::new(1, Duration::ZERO, Duration::ZERO);
+	/// let delay = strategy.next_delay(&first, &mut Random::new()).unwrap();
+	/// assert!(delay == Duration::ZERO || delay == slot);
+	/// ```
+	pub fn ieee_802_3(slot: Duration) -> Self {
+		Self::new(slot).jitter(Jitter::Discrete)
+	}
 }
 
 impl Backoff for Exponential {
@@ -279,7 +327,10 @@ impl Backoff for Exponential {
 		let slot = self.slot.as_secs_f64();
 		let k = failed.number.min(self.max_exponent);
 		let slots = (1_u64 << k) - 1;
-		let multiplier = random.unit() * slots as f64;
+		let multiplier = match self.jitter {
+			Jitter::Continuous => random.unit() * slots as f64,
+			Jitter::Discrete => random.up_to(slots) as f64,
+		};
 		let seconds = slot * multiplier;
 		Some(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
 	}
@@ -364,6 +415,20 @@ mod tests {
 		}
 	}
 	#[test]
+	fn discrete_is_uniform_integer_slots_including_endpoints() {
+		let mut random = Random::seeded(7);
+		let mut expected_random = random.clone();
+		let mut b = Exponential::ieee_802_3(Duration::from_secs(2));
+		let mut counts = [0; 4];
+		for _ in 0..4000 {
+			let slots = expected_random.up_to(3);
+			let delay = b.next_delay(&attempt(2, 0), &mut random).unwrap();
+			assert_eq!(delay, Duration::from_secs(slots * 2));
+			counts[usize::try_from(slots).unwrap()] += 1;
+		}
+		assert!(counts.into_iter().all(|count| (850..1150).contains(&count)));
+	}
+	#[test]
 	fn attempt_zero_has_an_empty_window() {
 		let mut b = Exponential::new(Duration::from_secs(1));
 		assert_eq!(
@@ -373,17 +438,22 @@ mod tests {
 	}
 	#[test]
 	fn extreme_slots_and_exponents_saturate() {
-		let mut b = Exponential::new(Duration::MAX).max_exponent(u32::MAX);
-		assert_eq!(b.max_exponent, 52);
-		assert_eq!(
-			b.next_delay(&attempt(u32::MAX, 0), &mut Random::seeded(1)),
-			Some(Duration::MAX)
-		);
-		let mut b = b.max_exponent(0);
-		assert_eq!(
-			b.next_delay(&attempt(u32::MAX, 0), &mut Random::seeded(1)),
-			Some(Duration::ZERO)
-		);
+		let mut random = Random::seeded(1);
+		for jitter in [Jitter::Continuous, Jitter::Discrete] {
+			let mut b = Exponential::new(Duration::MAX)
+				.max_exponent(u32::MAX)
+				.jitter(jitter);
+			assert_eq!(b.max_exponent, 52);
+			assert_eq!(
+				b.next_delay(&attempt(u32::MAX, 0), &mut random),
+				Some(Duration::MAX)
+			);
+			let mut b = b.max_exponent(0);
+			assert_eq!(
+				b.next_delay(&attempt(u32::MAX, 0), &mut random),
+				Some(Duration::ZERO)
+			);
+		}
 	}
 
 	mod test_distribution {
