@@ -151,6 +151,8 @@ impl fmt::Debug for Random {
 ///
 /// - [`Duration`]: the same delay every time; never stops on its own.
 ///
+/// - [`FromFn`]: any closure, made with [`from_fn`].
+///
 /// # State
 ///
 /// A strategy may keep state between calls; [`Exponential::adaptive`] does when it measures its slot. To start over for
@@ -196,6 +198,8 @@ impl fmt::Debug for Random {
 /// assert!(UpToThreeFailures.next_delay(&failure(2), &mut random).is_some());
 /// assert_eq!(UpToThreeFailures.next_delay(&failure(3), &mut random), None);
 /// ```
+///
+/// For one-off strategies, [`from_fn`] avoids writing a type.
 pub trait Backoff {
 	/// Return how long to wait after `failed` before the next attempt, or `None` to stop retrying.
 	///
@@ -435,6 +439,54 @@ impl Backoff for Duration {
 	}
 }
 
+/// Make a strategy from a closure.
+///
+/// The closure receives the failed [`Attempt`] and the [`Random`] generator, and returns the delay or `None` to stop,
+/// exactly like [`Backoff::next_delay`]. This is the closure counterpart of implementing [`Backoff`] for a type, in the
+/// same spirit as [`core::iter::from_fn`].
+///
+/// [`FromFn`] is `Clone` when the closure is, which closures are when everything they capture is. Each clone then has
+/// its own copy of any state captured by value (`move`).
+///
+/// ```
+/// use eb::backoff::{self, Attempt, Backoff, Random};
+/// use core::time::Duration;
+///
+/// // 10 ms, 20 ms, 30 ms, ..., giving up after the fifth failure.
+/// let mut linear = backoff::from_fn(|failed, _random| {
+///     (failed.number < 5).then(|| Duration::from_millis(10) * failed.number)
+/// });
+///
+/// let failure = |number| Attempt::new(number, Duration::ZERO, Duration::ZERO);
+/// assert_eq!(linear.next_delay(&failure(2), &mut Random::new()), Some(Duration::from_millis(20)));
+/// assert_eq!(linear.next_delay(&failure(5), &mut Random::new()), None);
+/// ```
+pub fn from_fn<F>(next_delay: F) -> FromFn<F>
+where
+	F: FnMut(&Attempt, &mut Random) -> Option<Duration>,
+{
+	FromFn(next_delay)
+}
+
+/// A strategy made from a closure by [`from_fn`].
+#[derive(Clone)]
+pub struct FromFn<F>(F);
+
+impl<F> fmt::Debug for FromFn<F> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("FromFn").finish_non_exhaustive()
+	}
+}
+
+impl<F> Backoff for FromFn<F>
+where
+	F: FnMut(&Attempt, &mut Random) -> Option<Duration>,
+{
+	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration> {
+		(self.0)(failed, random)
+	}
+}
+
 /// Compute the delay in accordance with the exponential backoff algorithm.
 ///
 /// Uses the `distribution` and `attempts_so_far` values to compute the number of `slot_time`'s
@@ -545,6 +597,19 @@ mod tests {
 			b.next_delay(&attempt(0, 0), &mut Random::seeded(1)),
 			Some(Duration::ZERO)
 		);
+	}
+	#[test]
+	fn from_fn_passes_attempt_and_random_through() {
+		let mut b = from_fn(|failed, random| {
+			Some(Duration::from_secs(
+				u64::from(failed.number) + random.up_to(0),
+			))
+		});
+		assert_eq!(
+			b.next_delay(&attempt(4, 0), &mut Random::seeded(1)),
+			Some(Duration::from_secs(4))
+		);
+		assert_eq!(format!("{b:?}"), "FromFn { .. }");
 	}
 	#[test]
 	fn caps_and_extreme_slots_never_overflow() {
