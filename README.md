@@ -21,7 +21,7 @@ Run the same command to update. `eb` requires Rust 1.88 or newer.
 ## Using the command-line tool
 
 ```text
-eb [-x <max>] [--] <command> [<argument>...]
+eb [<option>...] [--] <command> [<argument>...]
 ```
 
 `eb` runs `command` with its arguments. If the command exits with status 0, `eb` exits with status 0 too. If it exits
@@ -31,8 +31,22 @@ with any other status, `eb` waits and runs it again.
   exits with that attempt's exit status. `-x 0` exits successfully without running anything. Without `-x`, `eb` keeps
   retrying until the command succeeds or `eb` is interrupted, for example with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
-- **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. Everything after the
-  command's name is passed to it unchanged, so `eb make --help` shows `make`'s help, not `eb`'s.
+- **`-i <duration>`**, **`--slot-time <duration>`** sets the _slot_, the unit that `eb`'s waits are measured in,
+  instead of learning it from the command; see [Timing](#timing). A duration is a number and an optional unit, `ns`,
+  `us`, `ms`, `s`, `m` or `h`, such as `500ms`, `1.5s` or `1m`. A bare number is seconds, and `-i 0` never waits.
+
+- **`--sync-slots`** counts the time the failed attempt took towards the wait after it, so that attempts _start_ about
+  one wait apart. An attempt that took longer than the wait is followed by the next one immediately.
+
+- **`--discrete`** waits a whole number of slots, as Ethernet does, instead of any time in the window.
+
+- **`--stop-on <code>`** stops retrying when the command exits with status `code`, and exits with that status, for
+  failures that trying again will not fix. List several statuses with commas, repeat the option, or both:
+  `--stop-on 2,64 --stop-on 126`.
+
+- **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. All of `eb`'s options
+  go before the command: everything after the command's name is passed to it unchanged, so `eb make -i 5` passes
+  `-i 5` to `make`, and `eb make --help` shows `make`'s help, not `eb`'s.
 
 The command's standard input, output and error are those of `eb` itself.
 
@@ -42,8 +56,10 @@ The command's standard input, output and error are those of `eb` itself.
 | --- | --- |
 | The command succeeded | 0 |
 | `-x` attempts ran and the last one failed | the last attempt's exit status |
+| The command exited with a `--stop-on` status | that status |
 | The command was killed by a signal | 1, with an error message; `eb` does not retry |
 | No command, or an invalid `-x` | 1, with an error message |
+| An invalid `-i` or `--stop-on` value | 2, with an error message |
 | The command could not be started, for example because it does not exist | 101 (`eb` panics) |
 
 On Windows, an exit status that does not fit in 0–255 is reported as 1.
@@ -63,11 +79,23 @@ failed attempts so far, called the _slot_, and after the `n`th failure waits a r
 
 The window stops growing after the tenth failure. A command that fails in 100 milliseconds therefore waits at most about
 1.7 minutes between attempts, while one that takes 10 seconds to fail can wait up to about 2.8 hours. `eb` suits
-commands that fail quickly; for slow ones, consider `-x`, or wrapping the command in a timeout, such as
+commands that fail quickly; for slow ones, consider `-x`, a fixed slot, or wrapping the command in a timeout, such as
 `eb -- timeout 5 some-command`.
 
+`-i` fixes the slot, so that the waits no longer depend on how long the command takes. With `-i 1s`, `eb` waits up to 1
+second after the first failure, up to 3 seconds after the second, and so on, until the window reaches 1023 seconds
+(about 17 minutes) at the tenth failure.
+
+Normally, `eb` waits the whole time after an attempt fails, so the time between the starts of two attempts is the
+first one's runtime plus the wait. With `--sync-slots`, `eb` subtracts the runtime from the wait instead, stopping at
+zero. With the learned slot, this makes the first retry immediate: the window after one failure is one slot, which is
+that failure's runtime, so every possible wait is used up by the time the attempt ends.
+
 The random choice spreads out retries from many machines, so that they do not all retry at the same moment. The scheme
-is adapted from the collision backoff in Ethernet (IEEE 802.3).
+is adapted from the collision backoff in Ethernet (IEEE 802.3). Ethernet waits a whole number of slots, chosen from 0,
+1, 2 and so on up to the end of the window; `eb` does the same with `--discrete`. The average wait is the same either
+way, but whole slots can mean waiting no time at all: after the first failure, there is an even chance of retrying
+immediately.
 
 ### Logging
 
@@ -153,12 +181,11 @@ compares `eb`'s backoff with those of Ethernet, AWS and gRPC.
 
 ```text
 eb: A command executor exercising exponential backoff
-Copyright (C) 2019-2021 Kristofer J. Rye
+Copyright (C) 2019-2026 Kristofer J. Rye
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+the Free Software Foundation, version 3.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
