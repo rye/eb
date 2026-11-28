@@ -145,8 +145,9 @@ impl fmt::Debug for Random {
 /// A strategy that decides how long to wait before each retry, or that no retry should happen.
 ///
 /// `eb` calls [`next_delay`](Backoff::next_delay) once per failed attempt, and only when it would otherwise retry: if
-/// the attempt limit has been reached, the strategy is not consulted. Its answer is then checked against the [time
-/// limit](crate::RetryPolicy::max_elapsed), so a strategy does not need to know about attempt or time limits itself.
+/// the [retry predicate](crate::BlockingRetry::retry_while) rejects the error, or the attempt limit has been reached,
+/// the strategy is not consulted. Its answer is then checked against the [time limit](crate::RetryPolicy::max_elapsed),
+/// so a strategy does not need to know about attempt or time limits itself.
 ///
 /// Implementations provided by `eb`:
 ///
