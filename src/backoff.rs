@@ -153,6 +153,9 @@ impl fmt::Debug for Random {
 ///
 /// - [`FromFn`]: any closure, made with [`from_fn`].
 ///
+/// - [`BetweenStarts`]: an adapter, made with [`BackoffExt::between_starts`], that measures delays from the start of
+///   the failed attempt instead of its end.
+///
 /// # State
 ///
 /// A strategy may keep state between calls; [`Exponential::adaptive`] does when it measures its slot. To start over for
@@ -487,6 +490,66 @@ where
 	}
 }
 
+/// A strategy adapter that measures each delay from the start of the failed attempt rather than its end.
+///
+/// Made with [`BackoffExt::between_starts`] or [`BackoffExt::between_starts_if`]. When enabled, it subtracts the failed
+/// attempt's [runtime](Attempt::runtime) from the inner strategy's delay, stopping at zero. An attempt that ran longer
+/// than the delay is followed immediately by the next one. When the inner strategy returns `None`, so does this
+/// adapter.
+#[derive(Clone, Debug)]
+pub struct BetweenStarts<B> {
+	inner: B,
+	enabled: bool,
+}
+
+/// Adapters available on every [`Backoff`] strategy.
+///
+/// This trait is implemented for every sized `Backoff`; import it to use its methods.
+pub trait BackoffExt: Backoff + Sized {
+	/// Measure delays from the start of each failed attempt, so that attempts _start_ at roughly the chosen interval.
+	///
+	/// For example, with a constant 10-second delay and an operation that takes 3 seconds to fail, `eb` waits 7
+	/// seconds, so attempts start 10 seconds apart:
+	///
+	/// ```
+	/// use eb::backoff::{Attempt, Backoff, BackoffExt, Random};
+	/// use core::time::Duration;
+	///
+	/// let mut strategy = Duration::from_secs(10).between_starts();
+	/// let failed = Attempt::new(1, Duration::from_secs(3), Duration::from_secs(3));
+	/// assert_eq!(strategy.next_delay(&failed, &mut Random::seeded(0)), Some(Duration::from_secs(7)));
+	/// ```
+	fn between_starts(self) -> BetweenStarts<Self> {
+		self.between_starts_if(true)
+	}
+
+	/// Like [`between_starts`](Self::between_starts), but only when `enabled` is true; otherwise, the inner strategy's
+	/// delays pass through unchanged.
+	///
+	/// This keeps the strategy's type the same either way, which is convenient when the choice comes from configuration
+	/// or a command-line flag.
+	fn between_starts_if(self, enabled: bool) -> BetweenStarts<Self> {
+		BetweenStarts {
+			inner: self,
+			enabled,
+		}
+	}
+}
+
+impl<B: Backoff> BackoffExt for B {}
+
+impl<B: Backoff> Backoff for BetweenStarts<B> {
+	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration> {
+		self.inner.next_delay(failed, random).map(|d| {
+			if self.enabled {
+				d.saturating_sub(failed.runtime)
+			} else {
+				d
+			}
+		})
+	}
+}
+
 /// Compute the delay in accordance with the exponential backoff algorithm.
 ///
 /// Uses the `distribution` and `attempts_so_far` values to compute the number of `slot_time`'s
@@ -596,6 +659,25 @@ mod tests {
 		assert_eq!(
 			b.next_delay(&attempt(0, 0), &mut Random::seeded(1)),
 			Some(Duration::ZERO)
+		);
+	}
+	#[test]
+	fn between_starts_saturates() {
+		let mut b = Duration::from_secs(3).between_starts();
+		let mut random = Random::seeded(1);
+		for (runtime, delay) in [(1, 2), (3, 0), (9, 0)] {
+			assert_eq!(
+				b.next_delay(&attempt(1, runtime), &mut random),
+				Some(Duration::from_secs(delay))
+			);
+		}
+	}
+	#[test]
+	fn disabled_between_starts_preserves_delay() {
+		let mut b = Duration::from_secs(3).between_starts_if(false);
+		assert_eq!(
+			b.next_delay(&attempt(1, 9), &mut Random::seeded(1)),
+			Some(Duration::from_secs(3))
 		);
 	}
 	#[test]
