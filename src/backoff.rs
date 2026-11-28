@@ -254,9 +254,11 @@ pub enum Jitter {
 /// | Smallest slot | none | [`min_slot`](Self::min_slot) |
 /// | Jitter | [`Jitter::Continuous`] | [`jitter`](Self::jitter) |
 /// | Largest exponent | 10 | [`max_exponent`](Self::max_exponent) |
+/// | Largest delay | none | [`max_delay`](Self::max_delay) |
 ///
 /// The exponent cap stops the window from growing, but the window is still proportional to the slot. With an
-/// [adaptive](Self::adaptive) slot that grows, the delay keeps growing too.
+/// [adaptive](Self::adaptive) slot that grows, the delay keeps growing too; consider setting
+/// [`max_delay`](Self::max_delay) if you need a firm bound on any one wait.
 ///
 /// This strategy never stops on its own. Pair it with a limit on the number of attempts or on the total time.
 ///
@@ -266,8 +268,10 @@ pub enum Jitter {
 /// use eb::backoff::{Attempt, Backoff, Exponential, Random};
 /// use core::time::Duration;
 ///
-/// // 100 ms slots; windows stop growing after 6 failures (6.3 s).
-/// let mut strategy = Exponential::new(Duration::from_millis(100)).max_exponent(6);
+/// // 100 ms slots; windows stop growing after 6 failures (6.3 s), and no single wait is longer than 2 s.
+/// let mut strategy = Exponential::new(Duration::from_millis(100))
+///     .max_exponent(6)
+///     .max_delay(Duration::from_secs(2));
 ///
 /// let third = Attempt::new(3, Duration::ZERO, Duration::ZERO);
 /// let delay = strategy.next_delay(&third, &mut Random::new()).unwrap();
@@ -280,6 +284,7 @@ pub struct Exponential {
 	min_slot: Duration,
 	max_exponent: u32,
 	jitter: Jitter,
+	max_delay: Option<Duration>,
 	mean: f64,
 	samples: f64,
 }
@@ -298,12 +303,13 @@ impl Exponential {
 			min_slot: Duration::ZERO,
 			max_exponent: 10,
 			jitter: Jitter::Continuous,
+			max_delay: None,
 			mean: 0.0,
 			samples: 0.0,
 		}
 	}
 
-	/// Create a strategy with a fixed `slot`, continuous jitter and a largest exponent of 10.
+	/// Create a strategy with a fixed `slot`, continuous jitter, a largest exponent of 10 and no largest delay.
 	///
 	/// A zero slot makes every delay zero.
 	pub fn new(slot: Duration) -> Self {
@@ -360,6 +366,16 @@ impl Exponential {
 		self
 	}
 
+	/// Never wait longer than `delay` at once.
+	///
+	/// The limit applies to the delay **after** jitter: a random draw longer than `delay` becomes exactly `delay`. When
+	/// the window is much larger than the limit, most delays will therefore equal the limit, rather than being spread
+	/// uniformly below it.
+	pub fn max_delay(mut self, delay: Duration) -> Self {
+		self.max_delay = Some(delay);
+		self
+	}
+
 	/// The Ethernet (IEEE 802.3) backoff rule with the given fixed slot: discrete jitter and a largest exponent of 10.
 	///
 	/// Ethernet also gives up after sixteen attempts in total. That limit is not part of the strategy, so enforce it
@@ -399,8 +415,13 @@ impl Backoff for Exponential {
 			Jitter::Continuous => random.unit() * slots as f64,
 			Jitter::Discrete => random.up_to(slots) as f64,
 		};
+		let cap = self.max_delay.unwrap_or(Duration::MAX);
 		let seconds = slot * multiplier;
-		Some(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
+		Some(if seconds >= cap.as_secs_f64() {
+			cap
+		} else {
+			Duration::try_from_secs_f64(seconds).unwrap_or(cap).min(cap)
+		})
 	}
 }
 
@@ -526,7 +547,7 @@ mod tests {
 		);
 	}
 	#[test]
-	fn extreme_slots_and_exponents_saturate() {
+	fn caps_and_extreme_slots_never_overflow() {
 		let mut random = Random::seeded(1);
 		for jitter in [Jitter::Continuous, Jitter::Discrete] {
 			let mut b = Exponential::new(Duration::MAX)
@@ -537,10 +558,28 @@ mod tests {
 				b.next_delay(&attempt(u32::MAX, 0), &mut random),
 				Some(Duration::MAX)
 			);
+			let mut b = b.max_delay(Duration::from_millis(5));
+			assert_eq!(
+				b.next_delay(&attempt(u32::MAX, 0), &mut random),
+				Some(Duration::from_millis(5))
+			);
 			let mut b = b.max_exponent(0);
 			assert_eq!(
 				b.next_delay(&attempt(u32::MAX, 0), &mut random),
 				Some(Duration::ZERO)
+			);
+		}
+	}
+	#[test]
+	fn hard_cap_is_after_jitter() {
+		let mut random = Random::seeded(11);
+		let mut reference = random.clone();
+		let mut b = Exponential::new(Duration::from_secs(4)).max_delay(Duration::from_secs(1));
+		for _ in 0..100 {
+			let raw = Duration::from_secs_f64(reference.unit() * 4.0);
+			assert_eq!(
+				b.next_delay(&attempt(1, 0), &mut random),
+				Some(raw.min(Duration::from_secs(1)))
 			);
 		}
 	}
