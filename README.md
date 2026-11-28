@@ -35,6 +35,9 @@ with any other status, `eb` waits and runs it again.
   instead of learning it from the command; see [Timing](#timing). A duration is a number and an optional unit, `ns`,
   `us`, `ms`, `s`, `m` or `h`, such as `500ms`, `1.5s` or `1m`. A bare number is seconds, and `-i 0` never waits.
 
+- **`--sync-slots`** counts the time the failed attempt took towards the wait after it, so that attempts _start_ about
+  one wait apart. An attempt that took longer than the wait is followed by the next one immediately.
+
 - **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. All of `eb`'s options
   go before the command: everything after the command's name is passed to it unchanged, so `eb make -i 5` passes
   `-i 5` to `make`, and `eb make --help` shows `make`'s help, not `eb`'s.
@@ -74,6 +77,11 @@ commands that fail quickly; for slow ones, consider `-x`, a fixed slot, or wrapp
 `-i` fixes the slot, so that the waits no longer depend on how long the command takes. With `-i 1s`, `eb` waits up to 1
 second after the first failure, up to 3 seconds after the second, and so on, until the window reaches 1023 seconds
 (about 17 minutes) at the tenth failure.
+
+Normally, `eb` waits the whole time after an attempt fails, so the time between the starts of two attempts is the
+first one's runtime plus the wait. With `--sync-slots`, `eb` subtracts the runtime from the wait instead, stopping at
+zero. With the learned slot, this makes the first retry immediate: the window after one failure is one slot, which is
+that failure's runtime, so every possible wait is used up by the time the attempt ends.
 
 The random choice spreads out retries from many machines, so that they do not all retry at the same moment. The scheme
 is adapted from the collision backoff in Ethernet (IEEE 802.3).
