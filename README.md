@@ -38,6 +38,8 @@ with any other status, `eb` waits and runs it again.
 - **`--sync-slots`** counts the time the failed attempt took towards the wait after it, so that attempts _start_ about
   one wait apart. An attempt that took longer than the wait is followed by the next one immediately.
 
+- **`--discrete`** waits a whole number of slots, as Ethernet does, instead of any time in the window.
+
 - **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. All of `eb`'s options
   go before the command: everything after the command's name is passed to it unchanged, so `eb make -i 5` passes
   `-i 5` to `make`, and `eb make --help` shows `make`'s help, not `eb`'s.
@@ -84,7 +86,10 @@ zero. With the learned slot, this makes the first retry immediate: the window af
 that failure's runtime, so every possible wait is used up by the time the attempt ends.
 
 The random choice spreads out retries from many machines, so that they do not all retry at the same moment. The scheme
-is adapted from the collision backoff in Ethernet (IEEE 802.3).
+is adapted from the collision backoff in Ethernet (IEEE 802.3). Ethernet waits a whole number of slots, chosen from 0,
+1, 2 and so on up to the end of the window; `eb` does the same with `--discrete`. The average wait is the same either
+way, but whole slots can mean waiting no time at all: after the first failure, there is an even chance of retrying
+immediately.
 
 ### Logging
 
