@@ -27,7 +27,7 @@
 //! | --- | --- | --- |
 //! | [`retry_while`](BlockingRetry::retry_while) | which errors to retry | every error |
 //! | [`before_attempt`](BlockingRetry::before_attempt), [`after_attempt`](BlockingRetry::after_attempt), [`before_wait`](BlockingRetry::before_wait), [`before_retry`](BlockingRetry::before_retry) | hooks | none |
-//! | [`sleep_with`](BlockingRetry::sleep_with) | how to wait | `std::thread::sleep`; required for async retries |
+//! | [`sleep_with`](BlockingRetry::sleep_with) | how to wait | `std::thread::sleep`, or Tokio's timer with the `tokio` feature |
 //! | [`seed`](BlockingRetry::seed) | the seed for jitter | seeded from the operating system |
 //!
 //! ## Type parameters
@@ -145,10 +145,10 @@
 //!
 //! # Waiting between attempts
 //!
-//! A blocking retry waits with [`std::thread::sleep`]. `eb` does not depend on any async runtime, so an async retry has
-//! to be told how to wait, with [`sleep_with`](AsyncRetry::sleep_with). It accepts any function from a [`Duration`] to
-//! a future that outputs `()`, such as `tokio::time::sleep`. For a timer whose future outputs something else, wrap it
-//! in an `async` block:
+//! A blocking retry waits with [`std::thread::sleep`]. An async retry waits with Tokio's timer when `eb`'s `tokio`
+//! feature is enabled. Without that feature, `eb` does not depend on any async runtime, and you tell it how to wait
+//! with [`sleep_with`](AsyncRetry::sleep_with). It accepts any function from a [`Duration`] to a future that outputs
+//! `()`, such as `tokio::time::sleep`. For a timer whose future outputs something else, wrap it in an `async` block:
 //!
 //! ```
 //! use eb::RetryPolicy;
@@ -176,7 +176,8 @@
 //! A blocking retry can also be given a different sleep function, which is useful for tests and simulations;
 //! `.sleep_with(|_| {})` skips the waits entirely.
 //!
-//! Calling `run` on an async retry that has no sleep function is a compile error that says so.
+//! Without the `tokio` feature, calling `run` on an async retry that has no sleep function is a compile error that
+//! names both fixes.
 //!
 //! # Async operations
 //!
@@ -535,8 +536,8 @@ impl<B: Backoff + Clone> RetryPolicy<B> {
 
 /// The sleep function a retry uses until [`sleep_with`](BlockingRetry::sleep_with) replaces it.
 ///
-/// For a [`BlockingRetry`], it waits with [`std::thread::sleep`]. An [`AsyncRetry`] cannot use it; give it a sleep
-/// function with [`sleep_with`](AsyncRetry::sleep_with).
+/// For a [`BlockingRetry`], it waits with [`std::thread::sleep`]. For an [`AsyncRetry`], it
+/// waits with `tokio::time::sleep` when `eb`'s `tokio` feature is enabled, and cannot be used otherwise.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultSleep;
 
@@ -568,10 +569,12 @@ impl BlockingSleep for DefaultSleep {
 /// A way for an [`AsyncRetry`] to wait between attempts.
 ///
 /// Implemented for every function or closure that takes a [`Duration`] and returns a future that outputs `()`, such as
-/// `tokio::time::sleep`, so they can be passed to [`sleep_with`](AsyncRetry::sleep_with).
+/// `tokio::time::sleep`, so they can be passed to [`sleep_with`](AsyncRetry::sleep_with). With `eb`'s `tokio` feature,
+/// it is also implemented for [`DefaultSleep`], so async retries need no `sleep_with`.
 #[diagnostic::on_unimplemented(
 	message = "`{Self}` cannot be used to wait between async attempts",
-	note = "pass your runtime's sleep function, which returns a future, to `.sleep_with(..)`"
+	note = "enable `eb`'s `tokio` feature to wait with Tokio's timer by default",
+	note = "or pass your runtime's sleep function, which returns a future, to `.sleep_with(..)`"
 )]
 pub trait AsyncSleep {
 	/// The future returned by [`sleep`](Self::sleep).
@@ -588,6 +591,17 @@ where
 	type Sleep = Fut;
 	fn sleep(&mut self, delay: Duration) -> Fut {
 		self(delay)
+	}
+}
+
+/// Waits with `tokio::time::sleep`.
+///
+/// The returned future panics if it is polled outside a Tokio runtime with the time driver enabled.
+#[cfg(feature = "tokio")]
+impl AsyncSleep for DefaultSleep {
+	type Sleep = tokio::time::Sleep;
+	fn sleep(&mut self, delay: Duration) -> tokio::time::Sleep {
+		tokio::time::sleep(delay)
 	}
 }
 
@@ -1037,8 +1051,9 @@ macro_rules! builders {
 			/// Wait between attempts with `sleep` instead of the default.
 			///
 			/// For a [`BlockingRetry`], `sleep` is any `FnMut(Duration)` that blocks for that long; the default is
-			/// [`std::thread::sleep`]. For an [`AsyncRetry`], it is any function returning a future that completes
-			/// after that long, such as `tokio::time::sleep`, and `sleep_with` is required. See [Waiting between
+			/// [`std::thread::sleep`]. For an [`AsyncRetry`], it is any function returning a
+			/// future that completes after that long, such as `tokio::time::sleep`; with `eb`'s `tokio` feature, that
+			/// is the default, and otherwise, `sleep_with` is required. See [Waiting between
 			/// attempts](self#waiting-between-attempts).
 			///
 			/// `sleep` is never called after the final attempt. Passing a function that returns immediately, such as
@@ -1298,9 +1313,10 @@ impl<B, F, T, E, S, P, BA, AA, BW, BR>
 impl<B, F, T, E, S, P, BA, AA, BW, BR> AsyncRetry<B, F, T, E, S, P, Hooks<T, E, BA, AA, BW, BR>> {
 	/// Retry the operation until it succeeds or retrying stops, waiting between attempts without blocking the thread.
 	///
-	/// The wait uses the function given to [`sleep_with`](Self::sleep_with). See [The retry loop](self#the-retry-loop)
-	/// for exactly what `run` does, and [Waiting between attempts](self#waiting-between-attempts) and [Async
-	/// operations](self#async-operations) for other runtimes, cancellation, and when the returned future is `Send`.
+	/// The wait uses Tokio's timer with `eb`'s `tokio` feature, or the function given to
+	/// [`sleep_with`](Self::sleep_with). See [The retry loop](self#the-retry-loop) for exactly what `run` does, and
+	/// [Waiting between attempts](self#waiting-between-attempts) and [Async operations](self#async-operations) for
+	/// other runtimes, cancellation, and when the returned future is `Send`.
 	///
 	/// ```
 	/// use eb::RetryPolicy;
@@ -1325,6 +1341,12 @@ impl<B, F, T, E, S, P, BA, AA, BW, BR> AsyncRetry<B, F, T, E, S, P, Hooks<T, E, 
 	///
 	/// When retrying stops, returns a [`RetryError`] with the last attempt's error. See [`StopReason`] for when that
 	/// happens.
+	///
+	/// # Panics
+	///
+	/// With the `tokio` feature and no [`sleep_with`](Self::sleep_with), panics if a wait happens outside a Tokio
+	/// runtime with the time driver enabled. `#[tokio::main]` and `#[tokio::test]` enable it; a runtime built by hand
+	/// needs `enable_time` or `enable_all`.
 	pub async fn run<Fut>(self) -> Result<T, RetryError<E>>
 	where
 		B: Backoff,
@@ -1396,15 +1418,15 @@ pub trait Retryable: Sized {
 
 impl<F: FnMut() -> R, R> Retryable for F {}
 
-/// An async retry needs `sleep_with` before `run`:
+/// Without the `tokio` feature, an async retry needs `sleep_with` before `run`:
 ///
 /// ```compile_fail
 /// # async fn f() {
 /// let _ = eb::RetryPolicy::new().retry_async(|| async { Ok::<_, ()>(()) }).run().await;
 /// # }
 /// ```
-#[cfg(doctest)]
-pub struct AsyncRunNeedsSleep;
+#[cfg(all(doctest, not(feature = "tokio")))]
+pub struct AsyncRunNeedsSleepWithoutTokio;
 
 #[cfg(test)]
 mod tests {
@@ -1905,5 +1927,14 @@ mod tests {
 			StopReason::BackoffStopped.to_string(),
 			"the backoff strategy stopped retrying"
 		);
+	}
+
+	#[cfg(feature = "tokio")]
+	#[test]
+	fn tokio_is_the_default_async_sleep() {
+		let error = runtime()
+			.block_on(quick().retry_async(|| ready(Err::<(), _>(()))).run())
+			.unwrap_err();
+		assert_eq!(error.attempts, 3);
 	}
 }

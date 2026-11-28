@@ -12,6 +12,10 @@ readme = "README.md"
 keywords = ["cli", "exponential", "backoff", "tool"]
 categories = ["command-line-utilities"]
 
+[package.metadata.docs.rs]
+features = ["tokio"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [badges]
 is-it-maintained-issue-resolution = { repository = "rye/eb" }
 is-it-maintained-open-issues = { repository = "rye/eb" }
@@ -21,6 +25,7 @@ maintenance = { status = "actively-developed" }
 default = ["cli"]
 cli = ["dep:clap", "dep:anyhow", "dep:thiserror", "dep:log"]
 simple_logger = ["dep:simple_logger", "cli"]
+tokio = ["dep:tokio"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
@@ -29,6 +34,7 @@ simple_logger = { version = "5", optional = true }
 log = { version = "0.4.20", optional = true }
 rand = "0.10.0"
 thiserror = { version = "2", optional = true }
+tokio = { version = "1.0.1", optional = true, default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.0.1", default-features = false, features = ["rt", "time"] }
