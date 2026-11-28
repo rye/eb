@@ -27,7 +27,9 @@ fn main() -> anyhow::Result<ExitCode> {
 	}
 	let mut runner = CommandRunner::new(command);
 	// Without `-i`, the slot is the mean runtime of the failed attempts so far.
-	let backoff = cli::argv::slot_time(&matches).map_or_else(Exponential::adaptive, Exponential::new);
+	let backoff = cli::argv::slot_time(&matches)
+		.map_or_else(Exponential::adaptive, Exponential::new)
+		.jitter(cli::argv::jitter(&matches));
 	// With `--sync-slots`, the time spent in the failed attempt counts towards the wait after it.
 	let backoff = backoff.between_starts_if(cli::argv::sync_slots(&matches));
 	// Retry until the command succeeds, unless `-x` says otherwise.

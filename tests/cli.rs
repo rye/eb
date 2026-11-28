@@ -135,6 +135,24 @@ mod execution {
 	}
 
 	#[test]
+	fn discrete_jitter_retries_and_exhausts() {
+		for timing in [["-i", "0s"], ["-i", "1ms"]] {
+			for sync in [false, true] {
+				for (mode, code) in [("3", 0), ("never", 7)] {
+					let fixture = Fixture::new(mode);
+					let mut command = eb_with_default_timing();
+					command.args(timing).args(["--discrete", "-x", "3"]);
+					if sync {
+						command.arg("--sync-slots");
+					}
+					fixture.command(command).assert().code(code);
+					fixture.assert_count(3);
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn exhausted_limit_returns_last_child_code() {
 		let fixture = Fixture::new("never");
 		let mut command = eb();
@@ -199,6 +217,7 @@ mod execution {
 				"--slot-time",
 				"2s",
 				"--sync-slots",
+				"--discrete",
 				"--",
 				"'quoted'",
 				"λ",
@@ -208,7 +227,7 @@ mod execution {
 			.stdout(contains("attempt 1\n"));
 		fixture.assert_count(1);
 		fixture.assert_arguments(
-			"hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n--sync-slots\n--\n'quoted'\nλ\n",
+			"hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n--sync-slots\n--discrete\n--\n'quoted'\nλ\n",
 		);
 	}
 }

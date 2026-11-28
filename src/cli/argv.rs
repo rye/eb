@@ -1,3 +1,4 @@
+use eb::backoff::Jitter;
 use std::ffi::OsString;
 use std::process::Command;
 use std::time::Duration;
@@ -31,6 +32,14 @@ pub(crate) fn app() -> clap::Command {
 				.help("measures each wait from the start of the failed attempt, not its end"),
 		)
 		.arg(
+			Arg::new("discrete")
+				.long("discrete")
+				.action(clap::ArgAction::SetTrue)
+				.help(
+					"waits a whole number of slots, as Ethernet does, instead of any fraction of the window",
+				),
+		)
+		.arg(
 			// Once the program is seen, every remaining token belongs to it.
 			Arg::new("command")
 				.num_args(1..)
@@ -55,6 +64,15 @@ pub(crate) fn slot_time(arg_matches: &clap::ArgMatches) -> Option<Duration> {
 /// Whether `--sync-slots` was given: subtract each failed attempt's runtime from the wait that follows it.
 pub(crate) fn sync_slots(arg_matches: &clap::ArgMatches) -> bool {
 	arg_matches.get_flag("sync-slots")
+}
+
+/// The jitter to use: [`Jitter::Discrete`] with `--discrete`, otherwise the library's default, [`Jitter::Continuous`].
+pub(crate) fn jitter(arg_matches: &clap::ArgMatches) -> Jitter {
+	if arg_matches.get_flag("discrete") {
+		Jitter::Discrete
+	} else {
+		Jitter::Continuous
+	}
 }
 
 /// Parses a duration such as `500ms`, `1.5s` or `1m`. A bare number is seconds.
@@ -244,6 +262,29 @@ mod sync_slots {
 	fn on_before_the_command_only() {
 		assert!(sync_slots(&t_matches_from(&["eb", "--sync-slots", "cmd"])));
 		assert!(!sync_slots(&t_matches_from(&["eb", "cmd", "--sync-slots"])));
+	}
+}
+
+#[cfg(test)]
+mod jitter {
+	use super::{jitter, t_matches_from};
+	use eb::backoff::Jitter;
+
+	#[test]
+	fn continuous_by_default() {
+		assert_eq!(jitter(&t_matches_from(&["eb", "cmd"])), Jitter::Continuous);
+	}
+
+	#[test]
+	fn discrete_before_the_command_only() {
+		assert_eq!(
+			jitter(&t_matches_from(&["eb", "--discrete", "cmd"])),
+			Jitter::Discrete
+		);
+		assert_eq!(
+			jitter(&t_matches_from(&["eb", "cmd", "--discrete"])),
+			Jitter::Continuous
+		);
 	}
 }
 
