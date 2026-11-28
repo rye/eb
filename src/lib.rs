@@ -10,5 +10,6 @@
 pub mod backoff;
 pub mod retry;
 pub use retry::{
-	AsyncRetry, BlockingRetry, Decision, RetryError, RetryPolicy, Retryable, StopReason,
+	AsyncBorrowingRetry, AsyncRetry, BlockingRetry, Decision, RetryError, RetryPolicy, Retryable,
+	StopReason,
 };

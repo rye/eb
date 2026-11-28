@@ -13,6 +13,7 @@
 //! | --- | --- | --- | --- |
 //! | Blocking closure that returns a `Result` | [`RetryPolicy::retry_blocking`] | [`BlockingRetry`] | `.run()` |
 //! | Closure that returns a new future each call, such as `\|\| fetch(url)` | [`RetryPolicy::retry_async`] | [`AsyncRetry`] | `.run().await` |
+//! | `async` closure that changes its variables after an `.await` | [`RetryPolicy::retry_async_borrowing`] | [`AsyncBorrowingRetry`] | `.run().await` |
 //!
 //! Each `run` takes the retry by value and returns `Result<T, RetryError<E>>`, so a retry can only run once. To retry
 //! the same operation again later, create another retry from the policy. In these docs, a _run_ is one call to `run`:
@@ -20,7 +21,7 @@
 //!
 //! ## Configuring a retry
 //!
-//! Both types have the same builder methods. Each returns the retry with one setting changed, and calling one
+//! All three types have the same builder methods. Each returns the retry with one setting changed, and calling one
 //! again replaces the earlier setting.
 //!
 //! | Method | Sets | Default |
@@ -33,7 +34,7 @@
 //! ## Type parameters
 //!
 //! You rarely need to write a retry's type out, and usually cannot, because `F` is a closure. The parameters are the
-//! same for both types:
+//! same for all three types:
 //!
 //! - `B`: the backoff strategy, from the policy.
 //!
@@ -181,10 +182,35 @@
 //!
 //! # Async operations
 //!
-//! A future can only run once, so [`RetryPolicy::retry_async`] does not take a future. It takes a _future factory_: a
-//! closure or function that returns a new future on each call, which `eb` calls once per attempt and then awaits. The
-//! future may borrow from the surrounding function, such as a client or a URL, but not from the closure itself. Most
-//! async code fits:
+//! A future can only run once, so neither async method takes a future. Each takes a closure that `eb` calls once per
+//! attempt to create a new future, and then awaits that future.
+//!
+//! Like any future, the one returned by an async `run` does nothing until it is awaited. Dropping it cancels the retry:
+//! the attempt or wait in progress is dropped, and nothing further runs.
+//!
+//! There are two such methods, [`RetryPolicy::retry_async`] and [`RetryPolicy::retry_async_borrowing`], because Rust
+//! treats two kinds of closure differently. The question is whether each attempt's future _borrows from the closure
+//! itself_: whether it keeps using one of the closure's variables, such as a counter or a `Vec`, after an `.await`.
+//! Most async code does not, and `retry_async` is for that code. In short:
+//!
+//! | | [`retry_async`](RetryPolicy::retry_async) | [`retry_async_borrowing`](RetryPolicy::retry_async_borrowing) |
+//! | --- | --- | --- |
+//! | Takes | a closure that returns a new future each call | an `async` closure, `async \|\| { ... }` |
+//! | An attempt can change the closure's variables after an `.await` | no | yes |
+//! | The future returned by `run` is `Send` | when everything it holds is | only when the closure owns everything it uses |
+//! | Also available through [`Retryable`] | yes | no |
+//!
+//! Use `retry_async` unless the compiler rejects your closure, and switch to `retry_async_borrowing` only then.
+//!
+//! A future is `Send` when it can move to another thread while it waits. Multi-threaded runtimes rely on this:
+//! `tokio::spawn` requires it, and so do many web frameworks for their request handlers. If your code doesn't need
+//! `Send`, you can ignore that row of the table.
+//!
+//! ## Future factories: `retry_async`
+//!
+//! [`retry_async`](RetryPolicy::retry_async) takes a _future factory_: a closure or function that returns a new future
+//! on each call, where that future does not borrow from the closure itself. It may borrow other things, such as a
+//! client or a URL from the surrounding function. Most async code fits:
 //!
 //! - a closure that calls an async function or method, `|| client.fetch(url)`;
 //!
@@ -193,9 +219,6 @@
 //! - an `async fn` passed by name, such as `fetch_config`;
 //!
 //! - an `async` closure that only reads the variables it uses, `async || fetch(&url).await`.
-//!
-//! Like any future, the one returned by an async `run` does nothing until it is awaited. Dropping it cancels the retry:
-//! the attempt or wait in progress is dropped, and nothing further runs.
 //!
 //! A future factory can still change its own variables between attempts, as long as it does so before creating the
 //! future, and gives the future copies of what it needs:
@@ -222,13 +245,11 @@
 //! # });
 //! ```
 //!
-//! A future is `Send` when it can move to another thread while it waits. Multi-threaded runtimes rely on this:
-//! `tokio::spawn` requires it, and so do many web frameworks for their request handlers. The future returned by `run`
-//! is `Send` when the operation, its futures, the sleep function and its futures, the predicate, the hooks and the
-//! success and error types are all `Send`. That holds even when the operation borrows from the surrounding function, so
-//! a retry can run inside any future that must be `Send`, such as a web request handler. (`tokio::spawn` asks for more:
-//! the future must also own everything it uses, so the closure cannot borrow local variables. Move or clone what it
-//! needs into it instead.)
+//! The future returned by `run` is `Send` when the operation, its futures, the sleep function and its futures, the
+//! predicate, the hooks and the success and error types are all `Send`. That holds even when the operation borrows from
+//! the surrounding function, so a retry can run inside any future that must be `Send`, such as a web request handler.
+//! (`tokio::spawn` asks for more: the future must also own everything it uses, so the closure cannot borrow local
+//! variables. Move or clone what it needs into it instead.)
 //!
 //! ```
 //! use eb::{RetryError, RetryPolicy};
@@ -257,6 +278,158 @@
 //! # });
 //! ```
 //!
+//! ## Borrowing async closures: `retry_async_borrowing`
+//!
+//! Sometimes an attempt has to change one of the closure's variables _after_ an `.await`, for example to push each
+//! response it receives into a `Vec` from the surrounding function. Its future then has to borrow the closure itself,
+//! to reach that `Vec` after it resumes. Such a closure cannot hand out a new, independent future for every call, so it
+//! is not a future factory. (In Rust's terms, it implements `AsyncFnMut() -> Result<T, E>`, but not
+//! `FnMut() -> impl Future`.) `retry_async` rejects it, with the error "async closure does not implement `FnMut`
+//! because it captures state from its environment":
+//!
+//! ```compile_fail
+//! use eb::RetryPolicy;
+//! use core::future::ready;
+//!
+//! # #[derive(Debug)] struct Error;
+//! # struct Client;
+//! # impl Client { async fn fetch(&self, _: &str) -> Result<String, Error> { Ok("body".into()) } }
+//! # async fn f(client: &Client) {
+//! let mut bodies = Vec::new();
+//! let result = RetryPolicy::new()
+//!     .retry_async(async || {
+//!         let body = client.fetch("https://example.com").await?;
+//!         bodies.push(body); // Uses `bodies` after an `.await`.
+//!         if bodies.len() < 2 { Err(Error) } else { Ok(()) }
+//!     })
+//!     .sleep_with(|_| ready(()))
+//!     .run()
+//!     .await;
+//! # }
+//! ```
+//!
+//! [`retry_async_borrowing`](RetryPolicy::retry_async_borrowing) accepts it. The same code, with only the method name
+//! changed, compiles and runs:
+//!
+//! ```
+//! use eb::RetryPolicy;
+//! use core::future::ready;
+//!
+//! # #[derive(Debug)] struct Error;
+//! # struct Client;
+//! # impl Client { async fn fetch(&self, _: &str) -> Result<String, Error> { Ok("body".into()) } }
+//! # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! # rt.block_on(async {
+//! # let client = Client;
+//! let mut bodies = Vec::new();
+//! let result = RetryPolicy::new()
+//!     .retry_async_borrowing(async || {
+//!         let body = client.fetch("https://example.com").await?;
+//!         bodies.push(body);
+//!         if bodies.len() < 2 { Err(Error) } else { Ok(()) }
+//!     })
+//!     .sleep_with(|_| ready(()))
+//!     .run()
+//!     .await;
+//! assert!(result.is_ok());
+//! assert_eq!(bodies.len(), 2);
+//! # });
+//! ```
+//!
+//! The price is `Send`. Rust does not yet have a way for `eb` to require that every future such a closure returns is
+//! `Send`, so the compiler can only prove that `run`'s future is `Send` when the closure owns everything it uses, as an
+//! `async move` closure does. That is enough for `tokio::spawn`, which requires a future that owns everything anyway:
+//!
+//! ```
+//! use eb::RetryPolicy;
+//!
+//! # #[derive(Debug)] struct Error;
+//! # struct Client;
+//! # impl Client { async fn fetch(&self, _: &str) -> Result<String, Error> { Ok("body".into()) } }
+//! # let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+//! # rt.block_on(async {
+//! let client = Client;
+//! let mut bodies = Vec::new();
+//! let task = tokio::spawn(
+//!     RetryPolicy::new()
+//!         // Owns `client` and `bodies`, so the future is `Send`.
+//!         .retry_async_borrowing(async move || {
+//!             bodies.push(client.fetch("https://example.com").await?);
+//!             Ok::<_, Error>(bodies.len())
+//!         })
+//!         .sleep_with(tokio::time::sleep)
+//!         .run(),
+//! );
+//! assert_eq!(task.await.unwrap().unwrap(), 1);
+//! # });
+//! ```
+//!
+//! When the closure borrows from the surrounding function, `run`'s future is not `Send`, even if everything it borrows
+//! is.
+//! Awaiting it inside a future that must be `Send` fails with "implementation of `Send` is not general enough":
+//!
+//! ```compile_fail
+//! use eb::{RetryError, RetryPolicy};
+//! use core::future::Future;
+//!
+//! # #[derive(Debug)] struct Error;
+//! # struct Client;
+//! # impl Client { async fn fetch(&self, _: &str) -> Result<String, Error> { Ok("body".into()) } }
+//! fn require_send<F: Future + Send>(future: F) -> F {
+//!     future
+//! }
+//!
+//! async fn fetch_all(client: &Client, url: &str) -> Result<Vec<String>, RetryError<Error>> {
+//!     let mut bodies = Vec::new();
+//!     RetryPolicy::new()
+//!         .retry_async_borrowing(async || {
+//!             bodies.push(client.fetch(url).await?); // Borrows `client`, `url` and `bodies`.
+//!             Ok(())
+//!         })
+//!         .sleep_with(tokio::time::sleep)
+//!         .run()
+//!         .await?;
+//!     Ok(bodies)
+//! }
+//!
+//! let client = Client;
+//! let _ = require_send(fetch_all(&client, "https://example.com"));
+//! ```
+//!
+//! In that situation, go back to `retry_async`, and keep the changing state somewhere that can be changed through a
+//! shared reference, such as a [`Mutex`](std::sync::Mutex). The futures then only borrow the `Mutex`, not the closure:
+//!
+//! ```
+//! use eb::{RetryError, RetryPolicy};
+//! use core::future::Future;
+//! use std::sync::Mutex;
+//!
+//! # #[derive(Debug)] struct Error;
+//! # struct Client;
+//! # impl Client { async fn fetch(&self, _: &str) -> Result<String, Error> { Ok("body".into()) } }
+//! # fn require_send<F: Future + Send>(future: F) -> F { future }
+//! async fn fetch_all(client: &Client, url: &str) -> Result<Vec<String>, RetryError<Error>> {
+//!     let bodies = Mutex::new(Vec::new());
+//!     RetryPolicy::new()
+//!         .retry_async(async || {
+//!             let body = client.fetch(url).await?;
+//!             bodies.lock().unwrap().push(body); // Only a shared borrow of `bodies`.
+//!             Ok(())
+//!         })
+//!         .sleep_with(tokio::time::sleep)
+//!         .run()
+//!         .await?;
+//!     Ok(bodies.into_inner().unwrap())
+//! }
+//!
+//! # let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+//! # rt.block_on(async {
+//! let client = Client;
+//! let bodies = require_send(fetch_all(&client, "https://example.com")).await;
+//! assert_eq!(bodies.unwrap(), ["body"]);
+//! # });
+//! ```
+//!
 //! # Panics
 //!
 //! `eb` does not catch panics. A panic in the operation, predicate, hooks, strategy or sleep function propagates out of
@@ -274,9 +447,10 @@ use std::time::Instant;
 /// success and error types. It is cheap to clone, can be shared between threads (when `B` is `Send + Sync`), and can be
 /// kept in a configuration struct or built for each call.
 ///
-/// To retry an operation, turn the policy into a retry with [`retry_blocking`](Self::retry_blocking) or
-/// [`retry_async`](Self::retry_async), then call the retry's `run`. Each retry clones the policy, so the policy itself
-/// never changes and can be dropped while retries are still running.
+/// To retry an operation, turn the policy into a retry with [`retry_blocking`](Self::retry_blocking),
+/// [`retry_async`](Self::retry_async) or [`retry_async_borrowing`](Self::retry_async_borrowing), then call the retry's
+/// `run`. Each retry clones the policy, so the policy itself never changes and can be dropped while retries are still
+/// running.
 ///
 /// # Defaults
 ///
@@ -491,7 +665,9 @@ impl<B: Backoff + Clone> RetryPolicy<B> {
 	/// `eb` calls the closure once per attempt and awaits the future it returns; a future itself can only run once, so
 	/// it cannot be retried directly. Run the returned [`AsyncRetry`] with `.run().await`.
 	///
-	/// See [Async operations](self#async-operations) for which closures it accepts, with examples.
+	/// This is the method to use for async code, unless the compiler rejects the closure because its future borrows the
+	/// closure's own variables; then use [`retry_async_borrowing`](Self::retry_async_borrowing). See [Async
+	/// operations](self#async-operations) for the difference, with examples of both.
 	///
 	/// ```
 	/// use eb::RetryPolicy;
@@ -522,6 +698,46 @@ impl<B: Backoff + Clone> RetryPolicy<B> {
 		}
 	}
 
+	/// Prepare to retry an async closure, `async || { ... }`, whose futures may borrow the closure's own variables.
+	///
+	/// Use this when an attempt has to change one of the closure's variables after an `.await`, such as pushing each
+	/// response into a `Vec`. [`retry_async`](Self::retry_async) rejects such closures, because their futures borrow
+	/// the closure itself. Run the returned [`AsyncBorrowingRetry`] with `.run().await`.
+	///
+	/// The future returned by `run` is only `Send` when the closure owns everything it uses. See [Async
+	/// operations](self#async-operations) for the difference from `retry_async`, with examples of both.
+	///
+	/// ```
+	/// use eb::RetryPolicy;
+	/// use core::{future::ready, time::Duration};
+	/// use std::io;
+	/// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	/// # rt.block_on(async {
+	/// let mut calls = 0;
+	/// let result = RetryPolicy::new()
+	///     .constant_wait(Duration::ZERO)
+	///     .retry_async_borrowing(async || {
+	///         ready(()).await;
+	///         calls += 1; // Mutates a capture after an `.await`.
+	///         if calls < 3 { Err(io::Error::other("busy")) } else { Ok(calls) }
+	///     })
+	///     .retry_while(|e| e.kind() == io::ErrorKind::Other)
+	///     .sleep_with(|_| ready(()))
+	///     .run()
+	///     .await;
+	/// assert_eq!(result.unwrap(), 3);
+	/// # });
+	/// ```
+	pub fn retry_async_borrowing<T, E, F>(&self, op: F) -> AsyncBorrowingRetry<B, F, T, E>
+	where
+		F: AsyncFnMut() -> Result<T, E>,
+	{
+		AsyncBorrowingRetry {
+			op,
+			core: self.core(),
+		}
+	}
+
 	fn core<T, E>(&self) -> Core<B, T, E> {
 		Core {
 			policy: self.clone(),
@@ -536,7 +752,7 @@ impl<B: Backoff + Clone> RetryPolicy<B> {
 
 /// The sleep function a retry uses until [`sleep_with`](BlockingRetry::sleep_with) replaces it.
 ///
-/// For a [`BlockingRetry`], it waits with [`std::thread::sleep`]. For an [`AsyncRetry`], it
+/// For a [`BlockingRetry`], it waits with [`std::thread::sleep`]. For an [`AsyncRetry`] or [`AsyncBorrowingRetry`], it
 /// waits with `tokio::time::sleep` when `eb`'s `tokio` feature is enabled, and cannot be used otherwise.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultSleep;
@@ -566,7 +782,7 @@ impl BlockingSleep for DefaultSleep {
 	}
 }
 
-/// A way for an [`AsyncRetry`] to wait between attempts.
+/// A way for an [`AsyncRetry`] or [`AsyncBorrowingRetry`] to wait between attempts.
 ///
 /// Implemented for every function or closure that takes a [`Duration`] and returns a future that outputs `()`, such as
 /// `tokio::time::sleep`, so they can be passed to [`sleep_with`](AsyncRetry::sleep_with). With `eb`'s `tokio` feature,
@@ -754,8 +970,8 @@ impl<E: Error + 'static> Error for RetryError<E> {
 
 /// The hooks of a retry, bundled into one type parameter.
 ///
-/// Set them with the `before_attempt`, `after_attempt`, `before_wait` and `before_retry` builders of [`BlockingRetry`]
-/// and [`AsyncRetry`]. Each default does nothing. You never need to build or name this type
+/// Set them with the `before_attempt`, `after_attempt`, `before_wait` and `before_retry` builders of [`BlockingRetry`],
+/// [`AsyncRetry`] and [`AsyncBorrowingRetry`]. Each default does nothing. You never need to build or name this type
 /// yourself.
 pub struct Hooks<
 	T,
@@ -790,8 +1006,9 @@ impl<T, E> Hooks<T, E> {
 /// [`run`](Self::run), which consumes it and blocks the thread until retrying ends. A retry runs once; to retry the
 /// same operation again, create another.
 ///
-/// See [Configuring a retry](self#configuring-a-retry) for the builder methods, which [`AsyncRetry`] shares, and [Type
-/// parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and `H` stand for.
+/// See [Configuring a retry](self#configuring-a-retry) for the builder methods, which [`AsyncRetry`] and
+/// [`AsyncBorrowingRetry`] share, and [Type parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and
+/// `H` stand for.
 #[must_use = "a retry does nothing until its `run` method is called"]
 pub struct BlockingRetry<B, F, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = Hooks<T, E>> {
 	op: F,
@@ -805,15 +1022,34 @@ pub struct BlockingRetry<B, F, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = H
 /// [`run`](Self::run) and await the future it returns. A retry runs once; to retry the same operation again, create
 /// another.
 ///
-/// See [Configuring a retry](self#configuring-a-retry) for the builder methods, which [`BlockingRetry`] shares, and
-/// [Type parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and `H` stand for.
+/// See [Configuring a retry](self#configuring-a-retry) for the builder methods, which [`BlockingRetry`] and
+/// [`AsyncBorrowingRetry`] share, and [Type parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and
+/// `H` stand for.
 #[must_use = "a retry does nothing until its `run` method is called"]
 pub struct AsyncRetry<B, F, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = Hooks<T, E>> {
 	op: F,
 	core: Core<B, T, E, S, P, H>,
 }
 
-// Everything about a retry except the operation, shared by both retry types.
+/// An async closure bound to a policy, ready to be configured and run.
+///
+/// Create one with [`RetryPolicy::retry_async_borrowing`]. Optionally configure it, then call [`run`](Self::run) and
+/// await the future it returns. A retry runs once; to retry the same closure again, create another.
+///
+/// Unlike an [`AsyncRetry`], the closure's futures may borrow the closure's own variables. In exchange, the future
+/// returned by `run` is only `Send` when the closure owns everything it uses; see [Async
+/// operations](self#async-operations).
+///
+/// See [Configuring a retry](self#configuring-a-retry) for the builder methods, which [`BlockingRetry`] and
+/// [`AsyncRetry`] share, and [Type parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and `H`
+/// stand for.
+#[must_use = "a retry does nothing until its `run` method is called"]
+pub struct AsyncBorrowingRetry<B, F, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = Hooks<T, E>> {
+	op: F,
+	core: Core<B, T, E, S, P, H>,
+}
+
+// Everything about a retry except the operation, shared by the three retry types.
 struct Core<B, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = Hooks<T, E>> {
 	policy: RetryPolicy<B>,
 	sleep: S,
@@ -858,8 +1094,8 @@ impl<B, T, E, S, P, H> Core<B, T, E, S, P, H> {
 	}
 }
 
-// The builder methods, identical on both retry types. Each one returns the same retry type with one parameter changed,
-// which is why they are generated rather than written twice.
+// The builder methods, identical on all three retry types. Each one returns the same retry type with one parameter
+// changed, which is why they are generated rather than written three times.
 macro_rules! builders {
 	($Retry:ident) => {
 		// Each builder spells out the type it returns, with one parameter changed; aliases would hide that.
@@ -1051,7 +1287,7 @@ macro_rules! builders {
 			/// Wait between attempts with `sleep` instead of the default.
 			///
 			/// For a [`BlockingRetry`], `sleep` is any `FnMut(Duration)` that blocks for that long; the default is
-			/// [`std::thread::sleep`]. For an [`AsyncRetry`], it is any function returning a
+			/// [`std::thread::sleep`]. For an [`AsyncRetry`] or [`AsyncBorrowingRetry`], it is any function returning a
 			/// future that completes after that long, such as `tokio::time::sleep`; with `eb`'s `tokio` feature, that
 			/// is the default, and otherwise, `sleep_with` is required. See [Waiting between
 			/// attempts](self#waiting-between-attempts).
@@ -1114,6 +1350,7 @@ macro_rules! builders {
 
 builders!(BlockingRetry);
 builders!(AsyncRetry);
+builders!(AsyncBorrowingRetry);
 
 // The state of one running retry.
 struct State {
@@ -1375,11 +1612,80 @@ impl<B, F, T, E, S, P, BA, AA, BW, BR> AsyncRetry<B, F, T, E, S, P, Hooks<T, E, 
 	}
 }
 
+impl<B, F, T, E, S, P, BA, AA, BW, BR>
+	AsyncBorrowingRetry<B, F, T, E, S, P, Hooks<T, E, BA, AA, BW, BR>>
+{
+	/// Retry the async closure until it succeeds or retrying stops, waiting between attempts without blocking the
+	/// thread.
+	///
+	/// This behaves like [`AsyncRetry::run`], except that the closure's futures may borrow the closure's own variables.
+	/// The returned future is only `Send` when the closure owns everything it uses, as an `async move` closure does;
+	/// see [Async operations](self#async-operations).
+	///
+	/// ```
+	/// use eb::RetryPolicy;
+	/// use core::future::ready;
+	/// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	/// # rt.block_on(async {
+	/// let mut log = Vec::new();
+	/// let result = RetryPolicy::new()
+	///     .retry_async_borrowing(async || {
+	///         ready(()).await;
+	///         log.push("attempt"); // Borrows `log` across the `.await` above.
+	///         if log.len() < 2 { Err("not yet") } else { Ok(log.len()) }
+	///     })
+	///     .sleep_with(|_| ready(()))
+	///     .run()
+	///     .await;
+	/// assert_eq!(result.unwrap(), 2);
+	/// # });
+	/// ```
+	///
+	/// # Errors
+	///
+	/// When retrying stops, returns a [`RetryError`] with the last attempt's error. See [`StopReason`] for when that
+	/// happens.
+	///
+	/// # Panics
+	///
+	/// With the `tokio` feature and no [`sleep_with`](Self::sleep_with), panics if a wait happens outside a Tokio
+	/// runtime with the time driver enabled. `#[tokio::main]` and `#[tokio::test]` enable it; a runtime built by hand
+	/// needs `enable_time` or `enable_all`.
+	pub async fn run(self) -> Result<T, RetryError<E>>
+	where
+		B: Backoff,
+		F: AsyncFnMut() -> Result<T, E>,
+		S: AsyncSleep,
+		P: FnMut(&E) -> bool,
+		BA: FnMut(u32),
+		AA: FnMut(Result<&T, &E>, &Attempt, Decision),
+		BW: FnMut(&E, &Attempt, Duration),
+		BR: FnMut(&E, u32),
+	{
+		let Self { mut op, mut core } = self;
+		let mut state = State::new();
+		loop {
+			let started = core.begin(&state);
+			let result = op().await;
+			match core.finish(&state, started, result) {
+				Next::Done(result) => return result,
+				Next::Wait(pending) => {
+					core.sleep.sleep(pending.delay).await;
+					core.resume(&mut state, pending)?;
+				}
+			}
+		}
+	}
+}
+
 /// Start a retry from the operation instead of the policy.
 ///
 /// `op.retry_blocking(&policy)` is the same as `policy.retry_blocking(op)`; pick whichever reads better at the call
 /// site. The trait is implemented for every closure and function that takes no arguments, so it only needs to be
 /// imported.
+///
+/// There is no method for the closures that [`RetryPolicy::retry_async_borrowing`] takes; call that method on the
+/// policy instead.
 ///
 /// ```
 /// use eb::{RetryPolicy, Retryable};
@@ -1646,6 +1952,28 @@ mod tests {
 		);
 		assert_eq!(result.unwrap(), 3);
 		assert_eq!(*events.borrow(), expected_events());
+
+		events.borrow_mut().clear();
+		calls.set(0);
+		let mut borrowed = 0;
+		let result = runtime().block_on(
+			record_hooks!(
+				quick().retry_async_borrowing(async || {
+					ready(()).await;
+					borrowed += 1;
+					op()
+				}),
+				events
+			)
+			.sleep_with(|_| {
+				events.borrow_mut().push("sleep".to_string());
+				ready(())
+			})
+			.run(),
+		);
+		assert_eq!(result.unwrap(), 3);
+		assert_eq!(borrowed, 3);
+		assert_eq!(*events.borrow(), expected_events());
 	}
 
 	#[test]
@@ -1807,6 +2135,35 @@ mod tests {
 				)
 				.unwrap_err();
 			assert_cancelled(&e, calls, sleeps, retries, slow);
+
+			let (mut calls, mut sleeps, mut retries) = (0, 0, 0);
+			let e = runtime()
+				.block_on(
+					quick()
+						.max_elapsed(Duration::from_millis(10))
+						.retry_async_borrowing(async || {
+							calls += 1;
+							if calls == 1 {
+								Err("retained")
+							} else {
+								Ok(42)
+							}
+						})
+						.after_attempt(|_, _, _| pause(slow == Slow::AfterAttempt))
+						.before_wait(|_, _, _| pause(slow == Slow::BeforeWait))
+						.before_retry(|_, _| retries += 1)
+						.sleep_with(|_| {
+							sleeps += 1;
+							tokio::time::sleep(Duration::from_millis(if slow == Slow::Sleep {
+								30
+							} else {
+								0
+							}))
+						})
+						.run(),
+				)
+				.unwrap_err();
+			assert_cancelled(&e, calls, sleeps, retries, slow);
 		}
 	}
 
@@ -1932,6 +2289,21 @@ mod tests {
 	#[cfg(feature = "tokio")]
 	#[test]
 	fn tokio_is_the_default_async_sleep() {
+		let mut calls = 0;
+		let value = runtime().block_on(
+			quick()
+				.retry_async_borrowing(async || {
+					calls += 1;
+					tokio::time::sleep(Duration::ZERO).await;
+					if calls < 3 {
+						Err(())
+					} else {
+						Ok(calls)
+					}
+				})
+				.run(),
+		);
+		assert_eq!(value.unwrap(), 3);
 		let error = runtime()
 			.block_on(quick().retry_async(|| ready(Err::<(), _>(()))).run())
 			.unwrap_err();
