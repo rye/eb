@@ -38,11 +38,8 @@ fn main() -> anyhow::Result<ExitCode> {
 		})
 		// Signals are fatal; only ordinary non-zero exits are retried.
 		.retry_while(|outcome| matches!(outcome, Outcome::Retry(_)))
-		.before_wait(|outcome, _, delay| {
-			if let Outcome::Retry(status) = outcome {
-				info!("Child exited with status {status}; retrying after {delay:?}");
-			}
-		})
+		// Only retryable outcomes reach this hook, so `outcome` is always an exit status.
+		.before_wait(|outcome, _, delay| info!("Child failed ({outcome}); retrying after {delay:?}"))
 		.run();
 	match result.map_err(eb::RetryError::into_inner) {
 		Ok(()) => Ok(ExitCode::SUCCESS),
