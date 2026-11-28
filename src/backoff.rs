@@ -585,6 +585,11 @@ mod tests {
 		Attempt::new(number, Duration::from_secs(seconds), Duration::ZERO)
 	}
 	#[test]
+	fn default_random_draws_from_the_unit_interval() {
+		let mut random = Random::default();
+		assert!((0.0..1.0).contains(&random.unit()));
+	}
+	#[test]
 	fn continuous_matches_seeded_uniform_window() {
 		let mut random = Random::seeded(42);
 		let mut expected_random = random.clone();
