@@ -1,7 +1,7 @@
 //! Retry policies, retries and their results.
 //!
-//! The types you use directly are also re-exported at the crate root. The other types here, [`DefaultSleep`] and
-//! [`BlockingSleep`], appear in the retry types and their methods' bounds, but you rarely need to name them.
+//! The types you use directly are also re-exported at the crate root. The other types here, [`Hooks`], [`DefaultSleep`]
+//! and [`BlockingSleep`], appear in the retry types and their methods' bounds, but you rarely need to name them.
 //!
 //! # Retries
 //!
@@ -21,6 +21,7 @@
 //! | Method | Sets | Default |
 //! | --- | --- | --- |
 //! | [`retry_while`](BlockingRetry::retry_while) | which errors to retry | every error |
+//! | [`before_wait`](BlockingRetry::before_wait) | a hook | none |
 //! | [`sleep_with`](BlockingRetry::sleep_with) | how to wait | `std::thread::sleep` |
 //! | [`seed`](BlockingRetry::seed) | the seed for jitter | seeded from the operating system |
 //!
@@ -37,6 +38,8 @@
 //! - `S`: the sleep function, from [`sleep_with`](BlockingRetry::sleep_with), or [`DefaultSleep`].
 //!
 //! - `P`: the retry predicate, from [`retry_while`](BlockingRetry::retry_while).
+//!
+//! - `H`: the [`Hooks`].
 //!
 //! # The retry loop
 //!
@@ -58,11 +61,14 @@
 //!    4. The [time limit](RetryPolicy::max_elapsed) has been reached, or the delay is longer than what is left of it:
 //!       [`MaxElapsed`](StopReason::MaxElapsed).
 //!
-//! 4. Wait for the delay.
+//! 4. Call [`before_wait`](BlockingRetry::before_wait) with the error, the failed attempt and the delay. Then check the
+//!    time limit again, since the hook may have taken a while.
 //!
-//! 5. Check the time limit again. Stop if it has run out, rather than starting an attempt after the deadline.
+//! 5. Wait for the delay.
 //!
-//! 6. Go back to step 1.
+//! 6. Check the time limit one last time. Stop if it has run out, rather than starting an attempt after the deadline.
+//!
+//! 7. Go back to step 1.
 //!
 //! When retrying stops, `run` returns a [`RetryError`] holding the error from the last attempt, how many attempts ran
 //! and why it stopped.
@@ -74,11 +80,13 @@
 //! - In steps 3.1 and 3.2, the strategy is not consulted, so an [adaptive](crate::backoff::Exponential::adaptive) slot
 //!   does not include the runtime of an attempt that will not be retried.
 //!
-//! - The check in step 5 can stop retrying after the strategy chose a delay, if the wait took longer than planned. The
-//!   [`RetryError::reason`] is then [`MaxElapsed`](StopReason::MaxElapsed).
+//! - `before_wait` only runs when there will be another attempt, so it never sees the final failure.
+//!
+//! - The checks in steps 4 and 6 can stop retrying after `before_wait` was told the delay, if the hook or the wait took
+//!   too long. The [`RetryError::reason`] is then [`MaxElapsed`](StopReason::MaxElapsed).
 //!
 //! - Everything except the attempts and the waits happens synchronously, on the thread that calls `run`. The predicate
-//!   is a plain function, called once for each failed attempt.
+//!   and the hooks are plain functions.
 //!
 //! # Counting attempts
 //!
@@ -92,11 +100,11 @@
 //!
 //! # Time limits and timeouts
 //!
-//! A [time limit](RetryPolicy::max_elapsed) bounds the wall-clock time of the whole run: attempts and waits together,
-//! measured from the start of the first attempt. `eb` checks it only between attempts. It never interrupts an attempt
-//! that is running, and it does not shorten a delay to fit: when the delay is longer than the time left, `eb` stops
-//! right away, instead of waiting until the deadline and failing then. The first attempt always runs, even with a zero
-//! limit.
+//! A [time limit](RetryPolicy::max_elapsed) bounds the wall-clock time of the whole run: attempts, hooks and waits
+//! together, measured from the start of the first attempt. `eb` checks it only between attempts. It never interrupts an
+//! attempt that is running, and it does not shorten a delay to fit: when the delay is longer than the time left, `eb`
+//! stops right away, instead of waiting until the deadline and failing then. The first attempt always runs, even with a
+//! zero limit.
 //!
 //! Because a running attempt is never interrupted, a run can overrun its time limit by up to one attempt's runtime. An
 //! attempt that never finishes, such as a request to a server that stopped responding, keeps the run waiting forever.
@@ -109,8 +117,8 @@
 //!
 //! # Panics
 //!
-//! `eb` does not catch panics. A panic in the operation, predicate, strategy or sleep function propagates out of `run`
-//! and ends the run.
+//! `eb` does not catch panics. A panic in the operation, predicate, hooks, strategy or sleep function propagates out of
+//! `run` and ends the run.
 
 use crate::backoff::{Attempt, Backoff, Exponential, Random};
 use core::{marker::PhantomData, num::NonZeroU32, time::Duration};
@@ -269,15 +277,15 @@ impl<B> RetryPolicy<B> {
 
 	/// Stop retrying once `total` wall-clock time has passed since the first attempt started.
 	///
-	/// The time limit covers attempts and waits. It is checked between attempts, never during one:
+	/// The time limit covers attempts, hooks and waits. It is checked between attempts, never during one:
 	///
 	/// - The first attempt always runs, even with a zero limit.
 	///
 	/// - If the next delay is longer than the time left, retrying stops immediately, rather than waiting until the
 	///   deadline.
 	///
-	/// - The limit is checked again after the wait, so an oversleeping timer cannot start an attempt after the
-	///   deadline.
+	/// - The limit is checked again after the hooks and after the wait, so slow hooks or an oversleeping timer cannot
+	///   start an attempt after the deadline.
 	///
 	/// When the limit stops retrying, the result is the error from the last attempt that ran, with
 	/// [`StopReason::MaxElapsed`]. A running attempt can still take the run past its limit; see [Time limits and
@@ -316,10 +324,11 @@ impl<B: Backoff + Clone> RetryPolicy<B> {
 	/// let policy = RetryPolicy::new();
 	/// let op = || Err::<(), _>(io::Error::other("x"));
 	///
-	/// // The error type is known here, so the closure below needs no annotations.
+	/// // The error type is known here, so the closures below need no annotations.
 	/// let _ = policy
 	///     .retry_blocking(op)
 	///     .retry_while(|e| e.kind() == io::ErrorKind::Interrupted)
+	///     .before_wait(|e, _, delay| eprintln!("{e}; retrying in {delay:?}"))
 	///     .run();
 	/// ```
 	pub fn retry_blocking<T, E, F>(&self, op: F) -> BlockingRetry<B, F, T, E>
@@ -337,6 +346,7 @@ impl<B: Backoff + Clone> RetryPolicy<B> {
 			policy: self.clone(),
 			sleep: DefaultSleep,
 			predicate: |_| true,
+			hooks: Hooks::new(),
 			random: Random::new(),
 			types: PhantomData,
 		}
@@ -437,6 +447,24 @@ impl<E> RetryError<E> {
 	}
 }
 
+/// The hooks of a retry, bundled into one type parameter.
+///
+/// Set them with the [`before_wait`](BlockingRetry::before_wait) builder. The default does nothing. You never need to
+/// build or name this type yourself.
+pub struct Hooks<T, E, BeforeWait = fn(&E, &Attempt, Duration)> {
+	before_wait: BeforeWait,
+	types: PhantomData<fn() -> (T, E)>,
+}
+
+impl<T, E> Hooks<T, E> {
+	fn new() -> Self {
+		Self {
+			before_wait: |_, _, _| {},
+			types: PhantomData,
+		}
+	}
+}
+
 /// A blocking operation bound to a policy, ready to be configured and run.
 ///
 /// Create one with [`RetryPolicy::retry_blocking`]. Optionally configure it, then call [`run`](Self::run), which
@@ -444,38 +472,52 @@ impl<E> RetryError<E> {
 /// another.
 ///
 /// See [Configuring a retry](self#configuring-a-retry) for the builder methods, and [Type
-/// parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S` and `P` stand for.
+/// parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and `H` stand for.
 #[must_use = "a retry does nothing until its `run` method is called"]
-pub struct BlockingRetry<B, F, T, E, S = DefaultSleep, P = fn(&E) -> bool> {
+pub struct BlockingRetry<B, F, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = Hooks<T, E>> {
 	op: F,
-	core: Core<B, T, E, S, P>,
+	core: Core<B, T, E, S, P, H>,
 }
 
 // Everything about a retry except the operation.
-struct Core<B, T, E, S = DefaultSleep, P = fn(&E) -> bool> {
+struct Core<B, T, E, S = DefaultSleep, P = fn(&E) -> bool, H = Hooks<T, E>> {
 	policy: RetryPolicy<B>,
 	sleep: S,
 	predicate: P,
+	hooks: H,
 	random: Random,
 	types: PhantomData<fn() -> (T, E)>,
 }
 
-impl<B, T, E, S, P> Core<B, T, E, S, P> {
-	fn retry_while<Q>(self, predicate: Q) -> Core<B, T, E, S, Q> {
+impl<B, T, E, S, P, H> Core<B, T, E, S, P, H> {
+	fn retry_while<Q>(self, predicate: Q) -> Core<B, T, E, S, Q, H> {
 		Core {
 			policy: self.policy,
 			sleep: self.sleep,
 			predicate,
+			hooks: self.hooks,
 			random: self.random,
 			types: PhantomData,
 		}
 	}
 
-	fn sleep_with<Q>(self, sleep: Q) -> Core<B, T, E, Q, P> {
+	fn sleep_with<Q>(self, sleep: Q) -> Core<B, T, E, Q, P, H> {
 		Core {
 			policy: self.policy,
 			sleep,
 			predicate: self.predicate,
+			hooks: self.hooks,
+			random: self.random,
+			types: PhantomData,
+		}
+	}
+
+	fn map_hooks<H2>(self, map: impl FnOnce(H) -> H2) -> Core<B, T, E, S, P, H2> {
+		Core {
+			policy: self.policy,
+			sleep: self.sleep,
+			predicate: self.predicate,
+			hooks: map(self.hooks),
 			random: self.random,
 			types: PhantomData,
 		}
@@ -486,7 +528,7 @@ impl<B, T, E, S, P> Core<B, T, E, S, P> {
 // so that other kinds of retry can share them.
 macro_rules! builders {
 	($Retry:ident) => {
-		impl<B, F, T, E, S, P> $Retry<B, F, T, E, S, P> {
+		impl<B, F, T, E, S, P, BW> $Retry<B, F, T, E, S, P, Hooks<T, E, BW>> {
 			/// Keep retrying only while `predicate` returns `true` for the latest error.
 			///
 			/// Like [`Iterator::take_while`], retrying stops at the first error for which the predicate returns
@@ -511,13 +553,46 @@ macro_rules! builders {
 			/// assert_eq!(error.reason, StopReason::NotRetryable);
 			/// assert_eq!(calls, 1);
 			/// ```
-			pub fn retry_while<Q>(self, predicate: Q) -> $Retry<B, F, T, E, S, Q>
+			pub fn retry_while<Q>(self, predicate: Q) -> $Retry<B, F, T, E, S, Q, Hooks<T, E, BW>>
 			where
 				Q: FnMut(&E) -> bool,
 			{
 				$Retry {
 					op: self.op,
 					core: self.core.retry_while(predicate),
+				}
+			}
+
+			/// Call `hook` just before every wait, with the error, the failed [`Attempt`] and the delay that follows.
+			///
+			/// It runs only once `eb` has decided to retry, so it is never called for the final failure or after a
+			/// success. The time limit is checked again after the hook returns, so a slow hook can still cancel the
+			/// retry. Calling `before_wait` again replaces the previous hook.
+			///
+			/// ```
+			/// use eb::RetryPolicy;
+			///
+			/// let mut log = Vec::new();
+			/// let _ = RetryPolicy::new()
+			///     .retry_blocking(|| Err::<(), _>("unavailable"))
+			///     .before_wait(|error, attempt, delay| {
+			///         log.push(format!("attempt {} failed: {error}; waiting {delay:?}", attempt.number));
+			///     })
+			///     .sleep_with(|_| {})
+			///     .run();
+			/// // Three attempts, but only two waits.
+			/// assert_eq!(log.len(), 2);
+			/// ```
+			pub fn before_wait<Q>(self, hook: Q) -> $Retry<B, F, T, E, S, P, Hooks<T, E, Q>>
+			where
+				Q: FnMut(&E, &Attempt, Duration),
+			{
+				$Retry {
+					op: self.op,
+					core: self.core.map_hooks(|_| Hooks {
+						before_wait: hook,
+						types: PhantomData,
+					}),
 				}
 			}
 
@@ -539,7 +614,7 @@ macro_rules! builders {
 			///     .run();
 			/// assert_eq!(waits.len(), 2);
 			/// ```
-			pub fn sleep_with<Q>(self, sleep: Q) -> $Retry<B, F, T, E, Q, P> {
+			pub fn sleep_with<Q>(self, sleep: Q) -> $Retry<B, F, T, E, Q, P, Hooks<T, E, BW>> {
 				$Retry {
 					op: self.op,
 					core: self.core.sleep_with(sleep),
@@ -610,10 +685,11 @@ struct Pending<E> {
 }
 
 // The decision machine shared by every runner. Only the attempt and the wait differ between them.
-impl<B, T, E, S, P> Core<B, T, E, S, P>
+impl<B, T, E, S, P, BW> Core<B, T, E, S, P, Hooks<T, E, BW>>
 where
 	B: Backoff,
 	P: FnMut(&E) -> bool,
+	BW: FnMut(&E, &Attempt, Duration),
 {
 	fn finish(&mut self, state: &State, started: Instant, result: Result<T, E>) -> Next<T, E> {
 		let attempt = Attempt::new(state.number, started.elapsed(), state.start.elapsed());
@@ -621,14 +697,24 @@ where
 			Ok(value) => return Next::Done(Ok(value)),
 			Err(error) => error,
 		};
-		match self.decide(state, &attempt, &error) {
-			Ok(delay) => Next::Wait(Pending {
+		let delay = match self.decide(state, &attempt, &error) {
+			Ok(delay) => delay,
+			Err(reason) => return Next::Done(Err(Self::give_up(state, error, attempt.runtime, reason))),
+		};
+		(self.hooks.before_wait)(&error, &attempt, delay);
+		if !self.out_of_time(state, delay) {
+			return Next::Wait(Pending {
 				error,
 				delay,
 				last_runtime: attempt.runtime,
-			}),
-			Err(reason) => Next::Done(Err(Self::give_up(state, error, attempt.runtime, reason))),
+			});
 		}
+		Next::Done(Err(Self::give_up(
+			state,
+			error,
+			attempt.runtime,
+			StopReason::MaxElapsed,
+		)))
 	}
 
 	fn decide(
@@ -691,7 +777,7 @@ where
 	}
 }
 
-impl<B, F, T, E, S, P> BlockingRetry<B, F, T, E, S, P> {
+impl<B, F, T, E, S, P, BW> BlockingRetry<B, F, T, E, S, P, Hooks<T, E, BW>> {
 	/// Retry the blocking operation until it succeeds or retrying stops, waiting between attempts by blocking the
 	/// thread.
 	///
@@ -724,6 +810,7 @@ impl<B, F, T, E, S, P> BlockingRetry<B, F, T, E, S, P> {
 		F: FnMut() -> Result<T, E>,
 		S: BlockingSleep,
 		P: FnMut(&E) -> bool,
+		BW: FnMut(&E, &Attempt, Duration),
 	{
 		let Self { mut op, mut core } = self;
 		let mut state = State::new();
@@ -894,28 +981,52 @@ mod tests {
 	}
 
 	#[test]
-	fn time_limit_rechecked_after_a_slow_sleep() {
-		let (mut calls, mut sleeps) = (0, 0);
-		let e = quick()
-			.max_elapsed(Duration::from_millis(10))
-			.retry_blocking(|| {
-				calls += 1;
-				if calls == 1 {
-					Err("retained")
-				} else {
-					Ok(42)
+	fn time_limit_rechecked_after_a_slow_hook_or_sleep() {
+		for slow_hook in [true, false] {
+			let (mut calls, mut sleeps) = (0, 0);
+			let pause = |active: bool| {
+				if active {
+					std::thread::sleep(Duration::from_millis(30));
 				}
-			})
-			.sleep_with(|_| {
-				sleeps += 1;
-				std::thread::sleep(Duration::from_millis(30));
-			})
-			.run()
-			.unwrap_err();
-		assert_eq!((calls, sleeps), (1, 1));
+			};
+			let e = quick()
+				.max_elapsed(Duration::from_millis(10))
+				.retry_blocking(|| {
+					calls += 1;
+					if calls == 1 {
+						Err("retained")
+					} else {
+						Ok(42)
+					}
+				})
+				.before_wait(|_, _, _| pause(slow_hook))
+				.sleep_with(|_| {
+					sleeps += 1;
+					pause(!slow_hook);
+				})
+				.run()
+				.unwrap_err();
+			assert_eq!((calls, sleeps), (1, u32::from(!slow_hook)));
+			assert_eq!(
+				(e.error, e.attempts, e.reason),
+				("retained", 1, StopReason::MaxElapsed)
+			);
+		}
+	}
+
+	#[test]
+	fn before_wait_sees_each_retry_but_not_the_final_failure() {
+		let mut seen = Vec::new();
+		let _ = quick()
+			.retry_blocking(|| Err::<(), _>("unavailable"))
+			.before_wait(|error, attempt, delay| seen.push((*error, attempt.number, delay)))
+			.run();
 		assert_eq!(
-			(e.error, e.attempts, e.reason),
-			("retained", 1, StopReason::MaxElapsed)
+			seen,
+			[
+				("unavailable", 1, Duration::ZERO),
+				("unavailable", 2, Duration::ZERO)
+			]
 		);
 	}
 
