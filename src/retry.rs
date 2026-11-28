@@ -1,0 +1,714 @@
+//! Retry policies, retries and their results.
+//!
+//! The types you use directly are also re-exported at the crate root. The other types here, [`DefaultSleep`] and
+//! [`BlockingSleep`], appear in the retry types and their methods' bounds, but you rarely need to name them.
+//!
+//! # Retries
+//!
+//! A [`RetryPolicy`] creates a _retry_: the object that does the retrying, made of one operation bound to the policy,
+//! ready to be configured and run. [`RetryPolicy::retry_blocking`] creates a [`BlockingRetry`] for a closure that
+//! returns a `Result`, and `.run()` runs it.
+//!
+//! Each `run` takes the retry by value and returns `Result<T, RetryError<E>>`, so a retry can only run once. To retry
+//! the same operation again later, create another retry from the policy. In these docs, a _run_ is one call to `run`:
+//! the first attempt, any retries, and the waits between them.
+//!
+//! ## Configuring a retry
+//!
+//! A retry has builder methods. Each returns the retry with one setting changed, and calling one again replaces the
+//! earlier setting.
+//!
+//! | Method | Sets | Default |
+//! | --- | --- | --- |
+//! | [`sleep_with`](BlockingRetry::sleep_with) | how to wait | `std::thread::sleep` |
+//! | [`seed`](BlockingRetry::seed) | the seed for jitter | seeded from the operating system |
+//!
+//! ## Type parameters
+//!
+//! You rarely need to write a retry's type out, and usually cannot, because `F` is a closure. The parameters are:
+//!
+//! - `B`: the backoff strategy, from the policy.
+//!
+//! - `F`: the operation.
+//!
+//! - `T` and `E`: the operation's success and error types.
+//!
+//! - `S`: the sleep function, from [`sleep_with`](BlockingRetry::sleep_with), or [`DefaultSleep`].
+//!
+//! # The retry loop
+//!
+//! Running a retry performs these steps:
+//!
+//! 1. Start the attempt. The first attempt starts immediately; there is no initial wait.
+//!
+//! 2. If the attempt succeeds, return the value.
+//!
+//! 3. If it fails, decide whether to retry. The first rule that applies stops retrying with the given [`StopReason`],
+//!    and returns the error now:
+//!
+//!    1. This was the last allowed attempt ([`RetryPolicy::max_attempts`]): [`MaxAttempts`](StopReason::MaxAttempts).
+//!
+//!    2. The [strategy](crate::backoff::Backoff) returns no delay: [`BackoffStopped`](StopReason::BackoffStopped).
+//!
+//! 4. Wait for the delay.
+//!
+//! 5. Go back to step 1.
+//!
+//! When retrying stops, `run` returns a [`RetryError`] holding the error from the last attempt, how many attempts ran
+//! and why it stopped.
+//!
+//! Some consequences worth spelling out:
+//!
+//! - `eb` never waits after the final attempt, so a run that fails three times waits twice.
+//!
+//! - In step 3.1, the strategy is not consulted, so an [adaptive](crate::backoff::Exponential::adaptive) slot does not
+//!   include the runtime of an attempt that will not be retried.
+//!
+//! - Everything except the attempts and the waits happens synchronously, on the thread that calls `run`.
+//!
+//! # Counting attempts
+//!
+//! Attempts are numbered from one, and every count includes the first attempt. `max_attempts(3)` therefore means one
+//! attempt and at most two retries, and a [`RetryError::attempts`] of 1 means the operation was never retried. The
+//! limit is a [`NonZeroU32`], so a policy that never tries at all cannot be written.
+//!
+//! Without a limit ([`RetryPolicy::unlimited`]), retrying stops anyway after the 4,294,967,295th (`u32::MAX`th)
+//! failure, with [`MaxAttempts`](StopReason::MaxAttempts), so that attempt numbers never overflow. With any realistic
+//! delay, that is far beyond the lifetime of the program.
+//!
+//! # Waiting between attempts
+//!
+//! A blocking retry waits with [`std::thread::sleep`]. It can be given a different sleep function, which is useful for
+//! tests and simulations; `.sleep_with(|_| {})` skips the waits entirely.
+//!
+//! # Panics
+//!
+//! `eb` does not catch panics. A panic in the operation, strategy or sleep function propagates out of `run` and ends
+//! the run.
+
+use crate::backoff::{Attempt, Backoff, Exponential, Random};
+use core::{marker::PhantomData, num::NonZeroU32, time::Duration};
+use std::time::Instant;
+
+/// A reusable retry policy: a backoff strategy plus a limit on how long to keep trying.
+///
+/// A policy says nothing about the operation it will retry, so one policy can serve many operations with different
+/// success and error types. It is cheap to clone, can be shared between threads (when `B` is `Send + Sync`), and can be
+/// kept in a configuration struct or built for each call.
+///
+/// To retry an operation, turn the policy into a retry with [`retry_blocking`](Self::retry_blocking), then call the
+/// retry's `run`. Each retry clones the policy, so the policy itself never changes and can be dropped while retries
+/// are still running.
+///
+/// # Defaults
+///
+/// | Setting | [`RetryPolicy::new`] | Builder |
+/// | --- | --- | --- |
+/// | Strategy | [`Exponential`] with one-second slots | [`backoff`](Self::backoff), [`constant_wait`](Self::constant_wait) |
+/// | Attempt limit | 3 | [`max_attempts`](Self::max_attempts), [`unlimited`](Self::unlimited) |
+///
+/// With these defaults, a failing operation is tried three times, waiting up to 1 s after the first failure and up to 3
+/// s after the second: at most 4 s of waiting, and 2 s on average.
+///
+/// The type parameter `B` is the strategy's type. You only need to write it when storing a policy in a struct or
+/// returning one from a function, for example `RetryPolicy<Duration>`, or plain `RetryPolicy`, which means
+/// `RetryPolicy<Exponential>`.
+///
+/// # Example
+///
+/// ```
+/// use eb::{backoff::Exponential, RetryPolicy};
+/// use core::{num::NonZero, time::Duration};
+///
+/// // Defined once, used for every request.
+/// let policy = RetryPolicy::new()
+///     .backoff(Exponential::new(Duration::from_millis(200)))
+///     .max_attempts(NonZero::new(5).unwrap());
+///
+/// let parsed: Result<u16, _> = policy.retry_blocking(|| "8080".parse()).run();
+/// assert_eq!(parsed.unwrap(), 8080);
+/// ```
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct RetryPolicy<B = Exponential> {
+	backoff: B,
+	max_attempts: Option<NonZeroU32>,
+}
+
+impl Default for RetryPolicy {
+	/// Same as [`RetryPolicy::new`].
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl RetryPolicy {
+	/// Create the default policy: at most three attempts, with [`Exponential`] backoff from one-second slots.
+	///
+	/// See [Defaults](RetryPolicy#defaults).
+	pub fn new() -> Self {
+		Self {
+			backoff: Exponential::default(),
+			max_attempts: NonZeroU32::new(3),
+		}
+	}
+}
+
+impl<B> RetryPolicy<B> {
+	/// Use a different backoff strategy, keeping the attempt limit.
+	///
+	/// Any [`Backoff`] that is also `Clone` can be used to retry operations. See the [`backoff`](crate::backoff) module
+	/// for the strategies `eb` provides.
+	///
+	/// ```
+	/// use eb::{backoff::{BackoffExt, Exponential}, RetryPolicy};
+	/// use core::time::Duration;
+	///
+	/// let quick = RetryPolicy::new().backoff(Exponential::new(Duration::from_millis(50)));
+	/// let starts_a_second_apart = RetryPolicy::new().backoff(Duration::from_secs(1).between_starts());
+	/// # let _ = (quick, starts_a_second_apart);
+	/// ```
+	pub fn backoff<B2>(self, backoff: B2) -> RetryPolicy<B2> {
+		RetryPolicy {
+			backoff,
+			max_attempts: self.max_attempts,
+		}
+	}
+
+	/// Wait the same `delay` after every failure, instead of backing off.
+	///
+	/// This is a shorthand for `.backoff(delay)`; a [`Duration`] is itself a [`Backoff`] strategy. A zero delay retries
+	/// immediately.
+	///
+	/// ```
+	/// use eb::RetryPolicy;
+	/// use core::time::Duration;
+	///
+	/// let policy = RetryPolicy::new().constant_wait(Duration::from_millis(200));
+	/// # let _ = policy;
+	/// ```
+	pub fn constant_wait(self, delay: Duration) -> RetryPolicy<Duration> {
+		self.backoff(delay)
+	}
+
+	/// Allow at most `n` attempts in total, counting the first.
+	///
+	/// `n = 1` disables retrying; `n = 3`, the default, allows two retries. When the limit is reached, retrying stops
+	/// with [`StopReason::MaxAttempts`].
+	///
+	/// The limit is a [`NonZeroU32`], because a policy has to try at least once. `NonZero::new(n).unwrap()` builds one
+	/// from a number; wrapping that in `const { ... }` turns a zero into a compile error instead of a panic.
+	///
+	/// ```
+	/// use eb::RetryPolicy;
+	/// use core::{num::NonZero, time::Duration};
+	///
+	/// let mut calls = 0;
+	/// let result = RetryPolicy::new()
+	///     .constant_wait(Duration::ZERO)
+	///     .max_attempts(const { NonZero::new(5).unwrap() })
+	///     .retry_blocking(|| {
+	///         calls += 1;
+	///         Err::<(), _>("unavailable")
+	///     })
+	///     .run();
+	/// assert!(result.is_err());
+	/// assert_eq!(calls, 5);
+	/// ```
+	pub fn max_attempts(mut self, n: NonZeroU32) -> Self {
+		self.max_attempts = Some(n);
+		self
+	}
+
+	/// Remove the attempt limit.
+	///
+	/// The policy then retries until the operation succeeds or the strategy stops.
+	pub fn unlimited(mut self) -> Self {
+		self.max_attempts = None;
+		self
+	}
+}
+
+impl<B: Backoff + Clone> RetryPolicy<B> {
+	/// Prepare to retry a blocking operation: a closure or function that returns a `Result`.
+	///
+	/// The returned [`BlockingRetry`]'s [`run`](BlockingRetry::run) waits between attempts with [`std::thread::sleep`],
+	/// blocking the thread. Don't use it inside async code, where it would hold up the executor for every wait.
+	///
+	/// ```
+	/// use eb::RetryPolicy;
+	///
+	/// let mut calls = 0;
+	/// let result = RetryPolicy::new()
+	///     .retry_blocking(|| {
+	///         calls += 1;
+	///         if calls < 2 { Err("busy") } else { Ok(calls) }
+	///     })
+	///     .sleep_with(|_| {})
+	///     .run();
+	/// assert_eq!(result.unwrap(), 2);
+	/// ```
+	pub fn retry_blocking<T, E, F>(&self, op: F) -> BlockingRetry<B, F, T, E>
+	where
+		F: FnMut() -> Result<T, E>,
+	{
+		BlockingRetry {
+			op,
+			core: self.core(),
+		}
+	}
+
+	fn core<T, E>(&self) -> Core<B, T, E> {
+		Core {
+			policy: self.clone(),
+			sleep: DefaultSleep,
+			random: Random::new(),
+			types: PhantomData,
+		}
+	}
+}
+
+/// The sleep function a retry uses until [`sleep_with`](BlockingRetry::sleep_with) replaces it.
+///
+/// For a [`BlockingRetry`], it waits with [`std::thread::sleep`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultSleep;
+
+/// A way for a [`BlockingRetry`] to wait between attempts.
+///
+/// Implemented for [`DefaultSleep`], which calls [`std::thread::sleep`], and for every `FnMut(Duration)`, so any
+/// function or closure that blocks for the given time can be passed to [`sleep_with`](BlockingRetry::sleep_with).
+#[diagnostic::on_unimplemented(
+	message = "`{Self}` cannot be used to wait between blocking attempts",
+	note = "a blocking retry needs a function that blocks for the given duration, such as `std::thread::sleep`"
+)]
+pub trait BlockingSleep {
+	/// Block the current thread for `delay`.
+	fn sleep(&mut self, delay: Duration);
+}
+
+impl<F: FnMut(Duration)> BlockingSleep for F {
+	fn sleep(&mut self, delay: Duration) {
+		self(delay);
+	}
+}
+
+impl BlockingSleep for DefaultSleep {
+	fn sleep(&mut self, delay: Duration) {
+		std::thread::sleep(delay);
+	}
+}
+
+/// Why retrying stopped and `run` returned an error.
+///
+/// Found in [`RetryError::reason`]. When several reasons apply at once, the one listed first in [The retry
+/// loop](self#the-retry-loop) wins: the attempt limit, then the strategy.
+///
+/// This enum is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopReason {
+	/// The attempt that failed was the last one allowed by [`RetryPolicy::max_attempts`], or the `u32::MAX`th attempt
+	/// of an [unlimited](RetryPolicy::unlimited) policy.
+	MaxAttempts,
+	/// The [strategy](crate::backoff::Backoff::next_delay) returned `None`.
+	BackoffStopped,
+}
+
+/// The error from the last attempt of a run, together with how many attempts were made and why retrying stopped.
+///
+/// Every `run` returns this as its error. Its fields are public; use [`into_inner`](Self::into_inner) to get just the
+/// operation's error, for example with `.map_err(RetryError::into_inner)`.
+///
+/// # Example
+///
+/// ```
+/// use eb::{RetryPolicy, StopReason};
+/// use core::time::Duration;
+///
+/// let error = RetryPolicy::new()
+///     .constant_wait(Duration::ZERO)
+///     .retry_blocking(|| Err::<(), _>("unavailable"))
+///     .run()
+///     .unwrap_err();
+///
+/// assert_eq!(error.error, "unavailable");
+/// assert_eq!(error.attempts, 3);
+/// assert_eq!(error.reason, StopReason::MaxAttempts);
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RetryError<E> {
+	/// The error returned by the last attempt.
+	pub error: E,
+	/// How many attempts ran, including the first. One means the operation was never retried.
+	pub attempts: u32,
+	/// Wall-clock time from the start of the first attempt until retrying stopped, including waits.
+	pub elapsed: Duration,
+	/// How long the last attempt ran before returning its error.
+	pub last_runtime: Duration,
+	/// Why retrying stopped.
+	pub reason: StopReason,
+}
+
+impl<E> RetryError<E> {
+	/// Return the operation's error, discarding the other details.
+	pub fn into_inner(self) -> E {
+		self.error
+	}
+}
+
+/// A blocking operation bound to a policy, ready to be configured and run.
+///
+/// Create one with [`RetryPolicy::retry_blocking`]. Optionally configure it, then call [`run`](Self::run), which
+/// consumes it and blocks the thread until retrying ends. A retry runs once; to retry the same operation again, create
+/// another.
+///
+/// See [Configuring a retry](self#configuring-a-retry) for the builder methods, and [Type
+/// parameters](self#type-parameters) for what `B`, `F`, `T`, `E` and `S` stand for.
+#[must_use = "a retry does nothing until its `run` method is called"]
+pub struct BlockingRetry<B, F, T, E, S = DefaultSleep> {
+	op: F,
+	core: Core<B, T, E, S>,
+}
+
+// Everything about a retry except the operation.
+struct Core<B, T, E, S = DefaultSleep> {
+	policy: RetryPolicy<B>,
+	sleep: S,
+	random: Random,
+	types: PhantomData<fn() -> (T, E)>,
+}
+
+impl<B, T, E, S> Core<B, T, E, S> {
+	fn sleep_with<Q>(self, sleep: Q) -> Core<B, T, E, Q> {
+		Core {
+			policy: self.policy,
+			sleep,
+			random: self.random,
+			types: PhantomData,
+		}
+	}
+}
+
+// The builder methods. Each one returns the same retry type with one parameter changed. They are generated by a macro
+// so that other kinds of retry can share them.
+macro_rules! builders {
+	($Retry:ident) => {
+		impl<B, F, T, E, S> $Retry<B, F, T, E, S> {
+			/// Wait between attempts with `sleep` instead of the default.
+			///
+			/// `sleep` is any `FnMut(Duration)` that blocks for that long; the default is [`std::thread::sleep`]. See
+			/// [Waiting between attempts](self#waiting-between-attempts).
+			///
+			/// `sleep` is never called after the final attempt. Passing a function that returns immediately, such as
+			/// `|_| {}`, skips the waits, which keeps tests fast.
+			///
+			/// ```
+			/// use eb::RetryPolicy;
+			///
+			/// let mut waits = Vec::new();
+			/// let _ = RetryPolicy::new()
+			///     .retry_blocking(|| Err::<(), _>("unavailable"))
+			///     .sleep_with(|delay| waits.push(delay))
+			///     .run();
+			/// assert_eq!(waits.len(), 2);
+			/// ```
+			pub fn sleep_with<Q>(self, sleep: Q) -> $Retry<B, F, T, E, Q> {
+				$Retry {
+					op: self.op,
+					core: self.core.sleep_with(sleep),
+				}
+			}
+
+			/// Make the strategy's random choices reproducible.
+			///
+			/// By default, each retry seeds its [`Random`] from the operating system, so two retries jitter
+			/// differently. With the same seed and the same sequence of attempt outcomes, two retries choose the same
+			/// delays. Delays from an [adaptive](crate::backoff::Exponential::adaptive) slot also depend on how long
+			/// each attempt took, so they are only reproducible if those runtimes are.
+			///
+			/// This is meant for tests and simulations. The sequence for a given seed can change between `eb` releases;
+			/// see [Reproducibility](crate::backoff::Random#reproducibility).
+			///
+			/// ```
+			/// use eb::RetryPolicy;
+			///
+			/// let policy = RetryPolicy::new();
+			/// let delays = |seed| {
+			///     let mut delays = Vec::new();
+			///     let _ = policy
+			///         .retry_blocking(|| Err::<(), _>(()))
+			///         .sleep_with(|delay| delays.push(delay))
+			///         .seed(seed)
+			///         .run();
+			///     delays
+			/// };
+			/// assert_eq!(delays(42), delays(42));
+			/// ```
+			pub fn seed(mut self, seed: u64) -> Self {
+				self.core.random = Random::seeded(seed);
+				self
+			}
+		}
+	};
+}
+
+builders!(BlockingRetry);
+
+// The state of one running retry.
+struct State {
+	start: Instant,
+	number: u32,
+}
+
+impl State {
+	fn new() -> Self {
+		Self {
+			start: Instant::now(),
+			number: 1,
+		}
+	}
+}
+
+// What a runner should do after an attempt.
+enum Next<T, E> {
+	Done(Result<T, RetryError<E>>),
+	Wait(Duration),
+}
+
+// The decision machine shared by every runner. Only the attempt and the wait differ between them.
+impl<B, T, E, S> Core<B, T, E, S>
+where
+	B: Backoff,
+{
+	fn finish(&mut self, state: &State, started: Instant, result: Result<T, E>) -> Next<T, E> {
+		let attempt = Attempt::new(state.number, started.elapsed(), state.start.elapsed());
+		let error = match result {
+			Ok(value) => return Next::Done(Ok(value)),
+			Err(error) => error,
+		};
+		match self.decide(state, &attempt) {
+			Ok(delay) => Next::Wait(delay),
+			Err(reason) => Next::Done(Err(Self::give_up(state, error, attempt.runtime, reason))),
+		}
+	}
+
+	fn decide(&mut self, state: &State, attempt: &Attempt) -> Result<Duration, StopReason> {
+		if self
+			.policy
+			.max_attempts
+			.is_some_and(|n| state.number >= n.get())
+			|| state.number == u32::MAX
+		{
+			return Err(StopReason::MaxAttempts);
+		}
+		self
+			.policy
+			.backoff
+			.next_delay(attempt, &mut self.random)
+			.ok_or(StopReason::BackoffStopped)
+	}
+
+	fn give_up(state: &State, error: E, last_runtime: Duration, reason: StopReason) -> RetryError<E> {
+		RetryError {
+			error,
+			attempts: state.number,
+			elapsed: state.start.elapsed(),
+			last_runtime,
+			reason,
+		}
+	}
+}
+
+impl<B, F, T, E, S> BlockingRetry<B, F, T, E, S> {
+	/// Retry the blocking operation until it succeeds or retrying stops, waiting between attempts by blocking the
+	/// thread.
+	///
+	/// The wait uses [`std::thread::sleep`] unless [`sleep_with`](Self::sleep_with) gave another function. This blocks
+	/// the calling thread for the whole retry, waits included, so do not call it from async code. See [The retry
+	/// loop](self#the-retry-loop) for exactly what `run` does.
+	///
+	/// ```
+	/// use eb::RetryPolicy;
+	/// use core::time::Duration;
+	///
+	/// let mut calls = 0;
+	/// let result = RetryPolicy::new()
+	///     .constant_wait(Duration::from_millis(1))
+	///     .retry_blocking(|| {
+	///         calls += 1;
+	///         if calls < 3 { Err("not yet") } else { Ok(calls) }
+	///     })
+	///     .run();
+	/// assert_eq!(result.unwrap(), 3);
+	/// ```
+	///
+	/// # Errors
+	///
+	/// When retrying stops, returns a [`RetryError`] with the last attempt's error. See [`StopReason`] for when that
+	/// happens.
+	pub fn run(self) -> Result<T, RetryError<E>>
+	where
+		B: Backoff,
+		F: FnMut() -> Result<T, E>,
+		S: BlockingSleep,
+	{
+		let Self { mut op, mut core } = self;
+		let mut state = State::new();
+		loop {
+			let started = Instant::now();
+			let result = op();
+			match core.finish(&state, started, result) {
+				Next::Done(result) => return result,
+				Next::Wait(delay) => {
+					core.sleep.sleep(delay);
+					state.number += 1;
+				}
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::backoff::{self, Exponential};
+
+	fn n(n: u32) -> NonZeroU32 {
+		NonZeroU32::new(n).unwrap()
+	}
+	fn quick() -> RetryPolicy<Duration> {
+		RetryPolicy::new().constant_wait(Duration::ZERO)
+	}
+	fn never() -> impl Backoff + Clone {
+		backoff::from_fn(|_, _| None)
+	}
+
+	#[test]
+	fn defaults_are_three_attempts_with_one_second_slots() {
+		let mut delays = Vec::new();
+		let error = RetryPolicy::default()
+			.retry_blocking(|| Err::<(), _>("unavailable"))
+			.sleep_with(|delay| delays.push(delay))
+			.run()
+			.unwrap_err();
+		assert_eq!(error.attempts, 3);
+		assert_eq!(error.reason, StopReason::MaxAttempts);
+		assert_eq!(delays.len(), 2);
+		assert!(delays[0] < Duration::from_secs(1));
+		assert!(delays[1] < Duration::from_secs(3));
+	}
+
+	#[test]
+	fn policy_reused_with_different_errors_and_owned_retry() {
+		let p = quick();
+		assert_eq!(
+			p.retry_blocking(|| Err::<(), _>(7))
+				.run()
+				.unwrap_err()
+				.error,
+			7
+		);
+		assert_eq!(
+			p.retry_blocking(|| Err::<(), _>("oops"))
+				.run()
+				.unwrap_err()
+				.error,
+			"oops"
+		);
+		let retry = {
+			let p = quick();
+			p.retry_blocking(|| Ok::<_, ()>(42))
+		};
+		assert_eq!(retry.run().unwrap(), 42);
+	}
+
+	#[test]
+	fn limits_and_constant_wait() {
+		let mut waits = Vec::new();
+		let error = RetryPolicy::new()
+			.constant_wait(Duration::from_millis(5))
+			.max_attempts(n(4))
+			.retry_blocking(|| Err::<(), _>(()))
+			.sleep_with(|delay| waits.push(delay))
+			.run()
+			.unwrap_err();
+		assert_eq!(error.attempts, 4);
+		assert_eq!(waits, [Duration::from_millis(5); 3]);
+		let error = quick()
+			.max_attempts(n(1))
+			.retry_blocking(|| Err::<(), _>(()))
+			.run()
+			.unwrap_err();
+		assert_eq!((error.attempts, error.reason), (1, StopReason::MaxAttempts));
+	}
+
+	#[test]
+	fn stop_reasons_and_precedence() {
+		let stop = |policy: RetryPolicy<_>| {
+			let e = policy.retry_blocking(|| Err::<(), _>(7)).run().unwrap_err();
+			(e.attempts, e.reason)
+		};
+		assert_eq!(
+			stop(RetryPolicy::new().unlimited().backoff(never())),
+			(1, StopReason::BackoffStopped)
+		);
+		assert_eq!(
+			stop(RetryPolicy::new().backoff(never()).max_attempts(n(1))),
+			(1, StopReason::MaxAttempts)
+		);
+	}
+
+	#[test]
+	fn unlimited_removes_attempt_limit_and_attempt_numbers_cannot_overflow() {
+		let p = quick().unlimited();
+		let mut calls = 0;
+		let result = p
+			.retry_blocking(|| {
+				calls += 1;
+				if calls < 5 {
+					Err(())
+				} else {
+					Ok(calls)
+				}
+			})
+			.run();
+		assert_eq!(result.unwrap(), 5);
+		let mut retry = p.retry_blocking(|| Err::<(), _>(()));
+		let state = State {
+			start: Instant::now(),
+			number: u32::MAX,
+		};
+		let Next::Done(Err(error)) = retry.core.finish(&state, Instant::now(), Err(())) else {
+			panic!("expected the retry to stop");
+		};
+		assert_eq!(
+			(error.reason, error.attempts),
+			(StopReason::MaxAttempts, u32::MAX)
+		);
+	}
+
+	#[test]
+	fn adaptive_state_and_seeded_random_are_per_retry() {
+		let p = RetryPolicy::new().backoff(Exponential::adaptive());
+		for _ in 0..2 {
+			let mut delays = Vec::new();
+			let e = p
+				.retry_blocking(|| Err::<(), _>(7))
+				.seed(42)
+				.sleep_with(|d| delays.push(d))
+				.run();
+			assert_eq!(e.unwrap_err().error, 7);
+			assert_eq!(delays.len(), 2);
+		}
+		// The configured policy is untouched even after both adaptive retries.
+		let mut original = p.backoff.clone();
+		let mut fresh = Exponential::adaptive();
+		let attempt = Attempt::new(3, Duration::from_secs(2), Duration::ZERO);
+		assert_eq!(
+			original.next_delay(&attempt, &mut Random::seeded(1)),
+			fresh.next_delay(&attempt, &mut Random::seeded(1))
+		);
+	}
+}

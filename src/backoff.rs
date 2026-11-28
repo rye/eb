@@ -5,8 +5,8 @@ use rand::{rngs::SmallRng, Rng, RngExt, SeedableRng};
 
 /// What happened during one attempt.
 ///
-/// The code that runs the attempts builds an `Attempt` after each failure and passes it to [`Backoff::next_delay`]. All
-/// three fields are meant to be measured with [`std::time::Instant`], not estimated.
+/// `eb` builds an `Attempt` after every failed attempt and passes it to [`Backoff::next_delay`]. `eb` measures all
+/// three fields with [`std::time::Instant`]; they are not estimates.
 ///
 /// The struct is `#[non_exhaustive]`: read its fields directly, but build one with [`Attempt::new`], which is mainly
 /// useful for unit testing a custom [`Backoff`] without running a real operation.
@@ -28,7 +28,7 @@ pub struct Attempt {
 	/// Which attempt this was, counting from one for the initial attempt.
 	///
 	/// After a failure, this is also the number of failures so far in the run, so a strategy can use it directly as the
-	/// backoff exponent.
+	/// backoff exponent. Attempts produced by `eb` are never numbered zero.
 	pub number: u32,
 	/// How long this attempt ran: from just before the operation was called until it returned. For an async operation,
 	/// this includes all time spent awaiting its future. It never includes a wait between attempts.
@@ -42,7 +42,7 @@ impl Attempt {
 	/// Describe an attempt.
 	///
 	/// See the field documentation for what each argument means. No relationship between the arguments is checked, so a
-	/// test can describe any situation, even an impossible one, such as attempt number zero.
+	/// test can describe any situation, even one a real retry could not produce, such as attempt number zero.
 	#[must_use]
 	pub const fn new(number: u32, runtime: Duration, elapsed: Duration) -> Self {
 		Self {
@@ -55,9 +55,10 @@ impl Attempt {
 
 /// A source of random numbers for backoff strategies.
 ///
-/// The code that runs the attempts owns one `Random` and lends it to [`Backoff::next_delay`] after every failure. A
-/// strategy draws its jitter from it instead of from a random number generator of its own, so seeding it with
-/// [`Random::seeded`] makes the strategy's delays reproducible as well.
+/// Each retry, such as a [`BlockingRetry`](crate::BlockingRetry), owns one `Random` and lends it to
+/// [`Backoff::next_delay`] after every failure. A custom strategy draws its jitter from it instead of from a random
+/// number generator of its own, so [`seed`](crate::BlockingRetry::seed) makes the strategy's delays reproducible as
+/// well.
 ///
 /// The generator is fast and statistically sound for jitter, but it is **not** cryptographically secure. Do not use it
 /// for secrets, tokens or anything an attacker should not be able to predict.
@@ -86,6 +87,8 @@ pub struct Random(SmallRng);
 
 impl Random {
 	/// Create a generator seeded from the operating system's entropy source.
+	///
+	/// This is how every retry gets its generator unless [`seed`](crate::BlockingRetry::seed) is used.
 	///
 	/// # Panics
 	///
@@ -141,50 +144,58 @@ impl fmt::Debug for Random {
 
 /// A strategy that decides how long to wait before each retry, or that no retry should happen.
 ///
-/// The code that runs the attempts calls [`next_delay`](Backoff::next_delay) once for each failed attempt it would
-/// otherwise retry, waits for the delay it returns, and stops retrying when it returns `None`. Limits on the number of
-/// attempts or the total time are its business, so a strategy does not need to know about them.
+/// `eb` calls [`next_delay`](Backoff::next_delay) once per failed attempt, and only when it would otherwise retry: if
+/// the attempt limit has been reached, the strategy is not consulted, so a strategy does not need to know about attempt
+/// limits itself.
 ///
 /// Implementations provided by `eb`:
 ///
-/// - [`Exponential`]: randomized exponential backoff.
+/// - [`Exponential`]: the default, randomized exponential backoff.
 ///
-/// - [`Duration`]: the same delay every time; never stops on its own.
+/// - [`Duration`]: the same delay every time; never stops on its own. [`RetryPolicy::constant_wait`] is a shorthand for
+///   using one.
 ///
 /// - [`FromFn`]: any closure, made with [`from_fn`].
 ///
 /// - [`BetweenStarts`]: an adapter, made with [`BackoffExt::between_starts`], that measures delays from the start of
 ///   the failed attempt instead of its end.
 ///
-/// # State
+/// [`RetryPolicy::constant_wait`]: crate::RetryPolicy::constant_wait
 ///
-/// A strategy may keep state between calls; [`Exponential::adaptive`] does when it measures its slot. To start over for
-/// a new operation, clone a fresh strategy rather than reusing one that has seen failures. That only works if `Clone`
-/// makes an independent copy: a strategy that keeps its history behind an `Arc<Mutex<_>>` would share it across every
-/// clone.
+/// # State and `Clone`
+///
+/// A strategy may keep state between calls; [`Exponential::adaptive`] does when it measures its slot. Every retry works
+/// on its own clone of the policy's strategy, which is why the policy's `retry_*` methods require `Clone`, and why one
+/// retry cannot see another's history. That only works if `Clone` makes an independent copy: a strategy that keeps its
+/// history behind an `Arc<Mutex<_>>` would share it across every retry created from the policy.
 ///
 /// # Randomness
 ///
-/// Use the provided [`Random`] for any jitter, rather than a generator of your own, so that seeding it makes your
-/// strategy reproducible.
+/// Use the provided [`Random`] for any jitter, rather than a generator of your own. It is seeded per retry and can be
+/// made deterministic with [`seed`](crate::BlockingRetry::seed).
 ///
 /// # Examples
 ///
 /// A [`Duration`] is a strategy on its own:
 ///
 /// ```
-/// use eb::backoff::{Attempt, Backoff, Random};
+/// use eb::RetryPolicy;
 /// use core::time::Duration;
 ///
-/// let mut strategy = Duration::from_millis(100);
-/// let failed = Attempt::new(1, Duration::from_millis(5), Duration::from_millis(5));
-/// assert_eq!(strategy.next_delay(&failed, &mut Random::new()), Some(Duration::from_millis(100)));
+/// let result = RetryPolicy::new()
+///     .backoff(Duration::from_millis(1))
+///     .retry_blocking(|| Err::<(), _>("again"))
+///     .run();
+/// assert_eq!(result.unwrap_err().into_inner(), "again");
 /// ```
 ///
 /// A custom strategy that waits a random 0–100 ms and stops after the third failure:
 ///
 /// ```
-/// use eb::backoff::{Attempt, Backoff, Random};
+/// use eb::{
+///     backoff::{Attempt, Backoff, Random},
+///     RetryPolicy, StopReason,
+/// };
 /// use core::time::Duration;
 ///
 /// #[derive(Clone)]
@@ -196,17 +207,22 @@ impl fmt::Debug for Random {
 ///     }
 /// }
 ///
-/// let mut random = Random::seeded(1);
-/// let failure = |number| Attempt::new(number, Duration::ZERO, Duration::ZERO);
-/// assert!(UpToThreeFailures.next_delay(&failure(2), &mut random).is_some());
-/// assert_eq!(UpToThreeFailures.next_delay(&failure(3), &mut random), None);
+/// let error = RetryPolicy::new()
+///     .unlimited()
+///     .backoff(UpToThreeFailures)
+///     .retry_blocking(|| Err::<(), _>("again"))
+///     .run()
+///     .unwrap_err();
+/// assert_eq!(error.attempts, 3);
+/// assert_eq!(error.reason, StopReason::BackoffStopped);
 /// ```
 ///
 /// For one-off strategies, [`from_fn`] avoids writing a type.
 pub trait Backoff {
 	/// Return how long to wait after `failed` before the next attempt, or `None` to stop retrying.
 	///
-	/// Returning `None` stops retrying, keeping the failed attempt's error. `Some(Duration::ZERO)` retries immediately.
+	/// Returning `None` stops retrying with [`StopReason::BackoffStopped`](crate::StopReason::BackoffStopped) and the
+	/// failed attempt's error. `Some(Duration::ZERO)` retries immediately.
 	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration>;
 }
 
@@ -236,7 +252,7 @@ pub enum Jitter {
 	Discrete,
 }
 
-/// Exponential backoff with random jitter.
+/// Exponential backoff with random jitter: the default strategy.
 ///
 /// After failure `n`, it picks a random delay from a window of `slot * (2^k - 1)`, where `k = min(n, max_exponent)`, so
 /// the window roughly doubles with every failure, until the exponent `k` reaches `max_exponent` (10 by default). With
@@ -249,9 +265,9 @@ pub enum Jitter {
 /// - [`Exponential::new`] uses a fixed slot. Pick a duration on the scale of how long the failing resource usually
 ///   takes to recover.
 ///
-/// - [`Exponential::adaptive`] measures it: the slot is the mean runtime of every failed attempt so far. A command
-///   that fails after a minute then waits on the scale of minutes, while one that fails in a millisecond retries
-///   quickly. The `eb` command-line tool works this way.
+/// - [`Exponential::adaptive`] measures it: the slot is the mean runtime of every failed attempt so far in the retry. A
+///   command that fails after a minute then waits on the scale of minutes, while one that fails in a millisecond
+///   retries quickly. The `eb` command-line tool works this way.
 ///
 /// # Configuration
 ///
@@ -267,22 +283,24 @@ pub enum Jitter {
 /// [adaptive](Self::adaptive) slot that grows, the delay keeps growing too; consider setting
 /// [`max_delay`](Self::max_delay) if you need a firm bound on any one wait.
 ///
-/// This strategy never stops on its own. Pair it with a limit on the number of attempts or on the total time.
+/// This strategy never stops on its own. Retrying is bounded by the policy's
+/// [`max_attempts`](crate::RetryPolicy::max_attempts).
 ///
 /// # Example
 ///
 /// ```
-/// use eb::backoff::{Attempt, Backoff, Exponential, Random};
-/// use core::time::Duration;
+/// use eb::{backoff::Exponential, RetryPolicy};
+/// use core::{num::NonZero, time::Duration};
 ///
 /// // 100 ms slots; windows stop growing after 6 failures (6.3 s), and no single wait is longer than 2 s.
-/// let mut strategy = Exponential::new(Duration::from_millis(100))
+/// let strategy = Exponential::new(Duration::from_millis(100))
 ///     .max_exponent(6)
 ///     .max_delay(Duration::from_secs(2));
 ///
-/// let third = Attempt::new(3, Duration::ZERO, Duration::ZERO);
-/// let delay = strategy.next_delay(&third, &mut Random::new()).unwrap();
-/// assert!(delay < Duration::from_millis(700));
+/// let policy = RetryPolicy::new()
+///     .backoff(strategy)
+///     .max_attempts(NonZero::new(8).unwrap());
+/// # let _ = policy;
 /// ```
 #[derive(Clone, Debug)]
 #[must_use]
@@ -323,23 +341,19 @@ impl Exponential {
 		Self::with_slot(Slot::Fixed(slot))
 	}
 
-	/// Create a strategy whose slot is measured: the mean runtime of every failed attempt so far, including the one
-	/// that just failed.
+	/// Create a strategy whose slot is measured: the mean runtime of every failed attempt so far in the run, including
+	/// the one that just failed.
 	///
-	/// Waits are not counted. The measurements live in the strategy, so start each new operation from a fresh clone.
-	/// Very fast failures make for a very small slot, and so very frequent retries; set [`min_slot`](Self::min_slot)
-	/// to prevent that.
+	/// Waits are not counted, and the measurements start over with each run. Very fast failures make for a very small
+	/// slot, and so very frequent retries; set [`min_slot`](Self::min_slot) to prevent that.
 	///
 	/// ```
-	/// use eb::backoff::{Attempt, Backoff, Exponential, Random};
+	/// use eb::{backoff::Exponential, RetryPolicy};
 	/// use core::time::Duration;
 	///
 	/// // Scale waits to the operation, but never use a slot shorter than 50 ms.
-	/// let mut strategy = Exponential::adaptive().min_slot(Duration::from_millis(50));
-	///
-	/// // A failure after 2 ms would make a 2 ms slot; the floor raises it to 50 ms.
-	/// let fast = Attempt::new(1, Duration::from_millis(2), Duration::from_millis(2));
-	/// assert!(strategy.next_delay(&fast, &mut Random::new()).unwrap() < Duration::from_millis(50));
+	/// let policy = RetryPolicy::new().backoff(Exponential::adaptive().min_slot(Duration::from_millis(50)));
+	/// # let _ = policy;
 	/// ```
 	pub fn adaptive() -> Self {
 		Self::with_slot(Slot::Adaptive)
@@ -385,18 +399,17 @@ impl Exponential {
 
 	/// The Ethernet (IEEE 802.3) backoff rule with the given fixed slot: discrete jitter and a largest exponent of 10.
 	///
-	/// Ethernet also gives up after sixteen attempts in total. That limit is not part of the strategy, so enforce it
-	/// wherever attempts are counted.
+	/// Ethernet also gives up after sixteen attempts in total. That limit belongs to the policy, not the strategy, so
+	/// set it yourself:
 	///
 	/// ```
-	/// use eb::backoff::{Attempt, Backoff, Exponential, Random};
-	/// use core::time::Duration;
+	/// use eb::{backoff::Exponential, RetryPolicy};
+	/// use core::{num::NonZero, time::Duration};
 	///
-	/// let slot = Duration::from_nanos(51_200);
-	/// let mut strategy = Exponential::ieee_802_3(slot);
-	/// let first = Attempt::new(1, Duration::ZERO, Duration::ZERO);
-	/// let delay = strategy.next_delay(&first, &mut Random::new()).unwrap();
-	/// assert!(delay == Duration::ZERO || delay == slot);
+	/// let policy = RetryPolicy::new()
+	///     .backoff(Exponential::ieee_802_3(Duration::from_micros(51)))
+	///     .max_attempts(NonZero::new(16).unwrap());
+	/// assert_eq!(policy.retry_blocking(|| Ok::<_, ()>(())).run().unwrap(), ());
 	/// ```
 	pub fn ieee_802_3(slot: Duration) -> Self {
 		Self::new(slot).jitter(Jitter::Discrete)
@@ -435,7 +448,7 @@ impl Backoff for Exponential {
 /// Wait the same amount of time after every failure, and never stop.
 ///
 /// Pair it with an attempt or time limit, or it retries forever. A zero duration retries immediately, which is handy in
-/// tests.
+/// tests. [`RetryPolicy::constant_wait`](crate::RetryPolicy::constant_wait) is a shorthand for using one.
 impl Backoff for Duration {
 	fn next_delay(&mut self, _: &Attempt, _: &mut Random) -> Option<Duration> {
 		Some(*self)
@@ -444,25 +457,31 @@ impl Backoff for Duration {
 
 /// Make a strategy from a closure.
 ///
-/// The closure receives the failed [`Attempt`] and the [`Random`] generator, and returns the delay or `None` to stop,
+/// The closure receives the failed [`Attempt`] and the run's [`Random`], and returns the delay or `None` to stop,
 /// exactly like [`Backoff::next_delay`]. This is the closure counterpart of implementing [`Backoff`] for a type, in the
 /// same spirit as [`core::iter::from_fn`].
 ///
-/// [`FromFn`] is `Clone` when the closure is, which closures are when everything they capture is. Each clone then has
-/// its own copy of any state captured by value (`move`).
+/// To be used by a policy, the closure must be `Clone`, which closures are when everything they capture is. Each retry
+/// then works on its own copy, so state captured by value (`move`) starts afresh in every run.
 ///
 /// ```
-/// use eb::backoff::{self, Attempt, Backoff, Random};
+/// use eb::{backoff, RetryPolicy, StopReason};
 /// use core::time::Duration;
 ///
 /// // 10 ms, 20 ms, 30 ms, ..., giving up after the fifth failure.
-/// let mut linear = backoff::from_fn(|failed, _random| {
+/// let linear = backoff::from_fn(|failed, _random| {
 ///     (failed.number < 5).then(|| Duration::from_millis(10) * failed.number)
 /// });
 ///
-/// let failure = |number| Attempt::new(number, Duration::ZERO, Duration::ZERO);
-/// assert_eq!(linear.next_delay(&failure(2), &mut Random::new()), Some(Duration::from_millis(20)));
-/// assert_eq!(linear.next_delay(&failure(5), &mut Random::new()), None);
+/// let error = RetryPolicy::new()
+///     .unlimited()
+///     .backoff(linear)
+///     .retry_blocking(|| Err::<(), _>("unavailable"))
+///     .sleep_with(|_| {}) // Don't actually wait in this example.
+///     .run()
+///     .unwrap_err();
+/// assert_eq!(error.attempts, 5);
+/// assert_eq!(error.reason, StopReason::BackoffStopped);
 /// ```
 pub fn from_fn<F>(next_delay: F) -> FromFn<F>
 where
