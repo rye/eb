@@ -570,9 +570,9 @@ impl<T, E> Hooks<T, E> {
 
 /// A blocking operation bound to a policy, ready to be configured and run.
 ///
-/// Create one with [`RetryPolicy::retry_blocking`]. Optionally configure it, then call [`run`](Self::run), which
-/// consumes it and blocks the thread until retrying ends. A retry runs once; to retry the same operation again, create
-/// another.
+/// Create one with [`RetryPolicy::retry_blocking`] or [`Retryable::retry_blocking`]. Optionally configure it, then call
+/// [`run`](Self::run), which consumes it and blocks the thread until retrying ends. A retry runs once; to retry the
+/// same operation again, create another.
 ///
 /// See [Configuring a retry](self#configuring-a-retry) for the builder methods, and [Type
 /// parameters](self#type-parameters) for what `B`, `F`, `T`, `E`, `S`, `P` and `H` stand for.
@@ -1073,6 +1073,37 @@ impl<B, F, T, E, S, P, BA, AA, BW, BR>
 	}
 }
 
+/// Start a retry from the operation instead of the policy.
+///
+/// `op.retry_blocking(&policy)` is the same as `policy.retry_blocking(op)`; pick whichever reads better at the call
+/// site. The trait is implemented for every closure and function that takes no arguments, so it only needs to be
+/// imported.
+///
+/// ```
+/// use eb::{RetryPolicy, Retryable};
+///
+/// fn connect() -> Result<&'static str, &'static str> {
+///     Ok("connected")
+/// }
+///
+/// let policy = RetryPolicy::new();
+/// assert_eq!(connect.retry_blocking(&policy).run().unwrap(), "connected");
+/// ```
+pub trait Retryable: Sized {
+	/// The same as [`RetryPolicy::retry_blocking`] with this operation.
+	fn retry_blocking<B: Backoff + Clone, T, E>(
+		self,
+		policy: &RetryPolicy<B>,
+	) -> BlockingRetry<B, Self, T, E>
+	where
+		Self: FnMut() -> Result<T, E>,
+	{
+		policy.retry_blocking(self)
+	}
+}
+
+impl<F: FnMut() -> R, R> Retryable for F {}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1406,6 +1437,23 @@ mod tests {
 				.unwrap_err();
 			assert_cancelled(&e, calls, sleeps, retries, slow);
 		}
+	}
+
+	#[test]
+	fn retryable_extension_matches_policy_methods() {
+		let p = quick();
+		let mut calls = 0;
+		let blocking = (|| {
+			calls += 1;
+			if calls < 3 {
+				Err(())
+			} else {
+				Ok(42)
+			}
+		})
+		.retry_blocking(&p)
+		.run();
+		assert_eq!(blocking.unwrap(), 42);
 	}
 
 	#[test]
