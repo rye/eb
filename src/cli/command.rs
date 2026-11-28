@@ -1,4 +1,7 @@
-use std::process::{Command, ExitStatus};
+use std::{
+	fmt,
+	process::{Command, ExitStatus},
+};
 
 /// The result of a single attempt to run a command.
 pub(crate) enum Outcome {
@@ -9,6 +12,16 @@ pub(crate) enum Outcome {
 	Retry(ExitStatus),
 	/// The command was terminated by a signal; retrying will not help.
 	Fatal,
+}
+
+/// Describes the outcome for log messages, such as "exit status: 1" on Unix.
+impl fmt::Display for Outcome {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Outcome::Complete(status) | Outcome::Retry(status) => status.fmt(f),
+			Outcome::Fatal => f.write_str("terminated by a signal"),
+		}
+	}
 }
 
 /// Classifies a completed command's exit status into an `Outcome`.
@@ -48,6 +61,7 @@ mod tests {
 		let status = ExitStatus::from_raw(0);
 
 		assert!(matches!(classify(status), Outcome::Complete(_)));
+		assert_eq!(classify(status).to_string(), "exit status: 0");
 	}
 
 	#[test]
@@ -55,6 +69,7 @@ mod tests {
 		let status = ExitStatus::from_raw(1 << 8);
 
 		assert!(matches!(classify(status), Outcome::Retry(_)));
+		assert_eq!(classify(status).to_string(), "exit status: 1");
 	}
 
 	#[test]
@@ -62,5 +77,6 @@ mod tests {
 		let status = ExitStatus::from_raw(9);
 
 		assert!(matches!(classify(status), Outcome::Fatal));
+		assert_eq!(classify(status).to_string(), "terminated by a signal");
 	}
 }
