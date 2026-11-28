@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<ExitCode> {
 
 	let matches = cli::argv::app().get_matches();
 
-	let command: Command = cli::argv::command(&matches).ok_or(eb::Error::NoCommandGiven)?;
+	let command: Command = cli::argv::command(&matches).ok_or(Error::NoCommandGiven)?;
 	let mut runner = CommandRunner::new(command);
 
 	let mut iterations: u32 = 0;
@@ -63,7 +63,7 @@ fn main() -> anyhow::Result<ExitCode> {
 			}
 			Outcome::Fatal => {
 				error!("Child terminated by signal");
-				break Err(eb::Error::ChildProcessTerminatedWithSignal.into());
+				break Err(Error::ChildProcessTerminatedWithSignal.into());
 			}
 		}
 
@@ -92,3 +92,14 @@ fn main() -> anyhow::Result<ExitCode> {
 fn exit_code(code: i32) -> ExitCode {
 	u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
 }
+
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+	#[error("no command given")]
+	NoCommandGiven,
+	#[error("child process terminated with signal")]
+	ChildProcessTerminatedWithSignal,
+	#[error("invalid max argument value: {0}")]
+	InvalidMaxValue(String),
+}
+pub(crate) type Result<T> = std::result::Result<T, Error>;
