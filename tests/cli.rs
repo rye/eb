@@ -71,8 +71,18 @@ mod execution {
 			.command(command)
 			.assert()
 			.code(7)
+			.stderr("")
 			.stdout(contains("attempt 2\n"));
 		fixture.assert_count(2);
+	}
+
+	#[test]
+	fn zero_limit_does_not_start_the_child() {
+		let fixture = Fixture::new("never");
+		let mut command = eb();
+		command.args(["-x", "0"]);
+		fixture.command(command).assert().success().stdout("");
+		fixture.assert_count(0);
 	}
 
 	#[test]
