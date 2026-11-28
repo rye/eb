@@ -146,6 +146,8 @@ impl fmt::Debug for Random {
 ///
 /// Implementations provided by `eb`:
 ///
+/// - [`Exponential`]: randomized exponential backoff.
+///
 /// - [`Duration`]: the same delay every time; never stops on its own.
 ///
 /// # State
@@ -197,6 +199,90 @@ pub trait Backoff {
 	///
 	/// Returning `None` stops retrying, keeping the failed attempt's error. `Some(Duration::ZERO)` retries immediately.
 	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration>;
+}
+
+/// Exponential backoff with random jitter.
+///
+/// After failure `n`, it picks a random delay from a window of `slot * (2^k - 1)`, where `k = min(n, max_exponent)`, so
+/// the window roughly doubles with every failure, until the exponent `k` reaches `max_exponent` (10 by default). With
+/// the defaults and a one-second slot, the window is 1 s after the first failure, 3 s after the second, 7 s after the
+/// third, and so on up to 1023 s (about 17 minutes) from the tenth failure onward. The delay is drawn uniformly from
+/// the window, so the average delay is half the window.
+///
+/// The _slot_ is the unit of time the window is measured in. [`Exponential::new`] takes a fixed slot. Pick a duration
+/// on the scale of how long the failing resource usually takes to recover.
+///
+/// # Configuration
+///
+/// | Setting | Default | Builder |
+/// | --- | --- | --- |
+/// | Slot | fixed, one second | [`new`](Self::new) |
+/// | Largest exponent | 10 | [`max_exponent`](Self::max_exponent) |
+///
+/// This strategy never stops on its own. Pair it with a limit on the number of attempts or on the total time.
+///
+/// # Example
+///
+/// ```
+/// use eb::backoff::{Attempt, Backoff, Exponential, Random};
+/// use core::time::Duration;
+///
+/// // 100 ms slots; windows stop growing after 6 failures (6.3 s).
+/// let mut strategy = Exponential::new(Duration::from_millis(100)).max_exponent(6);
+///
+/// let third = Attempt::new(3, Duration::ZERO, Duration::ZERO);
+/// let delay = strategy.next_delay(&third, &mut Random::new()).unwrap();
+/// assert!(delay < Duration::from_millis(700));
+/// ```
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct Exponential {
+	slot: Duration,
+	max_exponent: u32,
+}
+
+impl Default for Exponential {
+	/// One-second fixed slots with all other settings at their defaults.
+	fn default() -> Self {
+		Self::new(Duration::from_secs(1))
+	}
+}
+
+impl Exponential {
+	/// Create a strategy with a fixed `slot` and a largest exponent of 10.
+	///
+	/// A zero slot makes every delay zero.
+	pub fn new(slot: Duration) -> Self {
+		Self {
+			slot,
+			max_exponent: 10,
+		}
+	}
+
+	/// Stop growing the window after `max` failures.
+	///
+	/// From failure `max` onward, the window stays at `slot * (2^max - 1)`. The default is 10, as in Ethernet. Zero
+	/// makes every delay zero.
+	///
+	/// Values above 52 are treated as 52, the largest exponent for which `2^max - 1` is exact in an `f64`. Even then, a
+	/// window too large for [`Duration`] saturates at [`Duration::MAX`] instead of panicking.
+	pub fn max_exponent(mut self, max: u32) -> Self {
+		self.max_exponent = max.min(52);
+		self
+	}
+}
+
+impl Backoff for Exponential {
+	// Both integer casts are exact because the exponent is clamped to 52.
+	#[allow(clippy::cast_precision_loss)]
+	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration> {
+		let slot = self.slot.as_secs_f64();
+		let k = failed.number.min(self.max_exponent);
+		let slots = (1_u64 << k) - 1;
+		let multiplier = random.unit() * slots as f64;
+		let seconds = slot * multiplier;
+		Some(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
+	}
 }
 
 /// Wait the same amount of time after every failure, and never stop.
@@ -263,6 +349,42 @@ pub fn wait_size_truncated<D: rand::distr::Distribution<f32>, R: rand::Rng>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	fn attempt(number: u32, seconds: u64) -> Attempt {
+		Attempt::new(number, Duration::from_secs(seconds), Duration::ZERO)
+	}
+	#[test]
+	fn continuous_matches_seeded_uniform_window() {
+		let mut random = Random::seeded(42);
+		let mut expected_random = random.clone();
+		let mut b = Exponential::new(Duration::from_secs(2));
+		for n in 1..20 {
+			let expected =
+				Duration::from_secs_f64(expected_random.unit() * 2.0 * f64::from((1_u32 << n.min(10)) - 1));
+			assert_eq!(b.next_delay(&attempt(n, 0), &mut random), Some(expected));
+		}
+	}
+	#[test]
+	fn attempt_zero_has_an_empty_window() {
+		let mut b = Exponential::new(Duration::from_secs(1));
+		assert_eq!(
+			b.next_delay(&attempt(0, 0), &mut Random::seeded(1)),
+			Some(Duration::ZERO)
+		);
+	}
+	#[test]
+	fn extreme_slots_and_exponents_saturate() {
+		let mut b = Exponential::new(Duration::MAX).max_exponent(u32::MAX);
+		assert_eq!(b.max_exponent, 52);
+		assert_eq!(
+			b.next_delay(&attempt(u32::MAX, 0), &mut Random::seeded(1)),
+			Some(Duration::MAX)
+		);
+		let mut b = b.max_exponent(0);
+		assert_eq!(
+			b.next_delay(&attempt(u32::MAX, 0), &mut Random::seeded(1)),
+			Some(Duration::ZERO)
+		);
+	}
 
 	mod test_distribution {
 		pub(super) struct Always1 {}
