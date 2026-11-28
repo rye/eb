@@ -5,9 +5,10 @@ use rand::{rngs::SmallRng, Rng, RngExt, SeedableRng};
 
 /// What happened during one attempt.
 ///
-/// `eb` builds an `Attempt` after every failed attempt, and passes it to [`Backoff::next_delay`] and to the
-/// [`before_wait`](crate::BlockingRetry::before_wait) hook. `eb` measures all three fields with [`std::time::Instant`];
-/// they are not estimates.
+/// `eb` builds an `Attempt` after every attempt. It passes the attempt to the
+/// [`after_attempt`](crate::BlockingRetry::after_attempt) and [`before_wait`](crate::BlockingRetry::before_wait) hooks,
+/// and, after a failure, to [`Backoff::next_delay`]. `eb` measures all three fields with [`std::time::Instant`]; they
+/// are not estimates.
 ///
 /// The struct is `#[non_exhaustive]`: read its fields directly, but build one with [`Attempt::new`], which is mainly
 /// useful for unit testing a custom [`Backoff`] without running a real operation.

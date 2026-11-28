@@ -8,4 +8,4 @@
 
 pub mod backoff;
 pub mod retry;
-pub use retry::{BlockingRetry, RetryError, RetryPolicy, StopReason};
+pub use retry::{BlockingRetry, Decision, RetryError, RetryPolicy, StopReason};
