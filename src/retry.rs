@@ -127,7 +127,7 @@
 //! `run` and ends the run.
 
 use crate::backoff::{Attempt, Backoff, Exponential, Random};
-use core::{marker::PhantomData, num::NonZeroU32, time::Duration};
+use core::{error::Error, fmt, marker::PhantomData, num::NonZeroU32, time::Duration};
 use std::time::Instant;
 
 /// A reusable retry policy: a backoff strategy plus limits on how long to keep trying.
@@ -416,6 +416,9 @@ pub enum Decision {
 /// [The retry loop](self#the-retry-loop) wins: the predicate, then the attempt limit, then the strategy, then the time
 /// limit.
 ///
+/// Its [`Display`](fmt::Display) form completes the sentence "retrying stopped because…", for example "the attempt
+/// limit was reached".
+///
 /// This enum is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -431,6 +434,17 @@ pub enum StopReason {
 	BackoffStopped,
 }
 
+impl fmt::Display for StopReason {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::NotRetryable => "the error was not retryable",
+			Self::MaxAttempts => "the attempt limit was reached",
+			Self::MaxElapsed => "the time limit was reached",
+			Self::BackoffStopped => "the backoff strategy stopped retrying",
+		})
+	}
+}
+
 /// The error from the last attempt of a run, together with how many attempts were made and why retrying stopped.
 ///
 /// Every `run` returns this as its error. Its fields are public; use [`into_inner`](Self::into_inner) to get just the
@@ -438,6 +452,30 @@ pub enum StopReason {
 ///
 /// For more detail, such as the runtime of every attempt, collect it in the
 /// [`after_attempt`](BlockingRetry::after_attempt) hook.
+///
+/// # Formatting and error chains
+///
+/// When `E` implements [`Display`](fmt::Display), so does `RetryError<E>`, for example as "gave up after 3 attempts
+/// because the attempt limit was reached: unavailable". The exact wording is not a stable interface.
+///
+/// When `E` implements [`Error`], so does `RetryError<E>`, with the operation's error as its
+/// [`source`](core::error::Error::source). Some popular error types, such as `anyhow::Error` and `Box<dyn Error>`, do
+/// not implement `Error` themselves, so a `RetryError` of them cannot be converted with `?`. Use
+/// [`into_inner`](Self::into_inner) first:
+///
+/// ```
+/// use eb::{RetryError, RetryPolicy};
+/// use std::error::Error;
+///
+/// fn request() -> Result<(), Box<dyn Error>> {
+///     RetryPolicy::new()
+///         .retry_blocking(|| Ok::<_, Box<dyn Error>>(()))
+///         .run()
+///         .map_err(RetryError::into_inner)?;
+///     Ok(())
+/// }
+/// request().unwrap();
+/// ```
 ///
 /// # Example
 ///
@@ -454,6 +492,7 @@ pub enum StopReason {
 /// assert_eq!(error.error, "unavailable");
 /// assert_eq!(error.attempts, 3);
 /// assert_eq!(error.reason, StopReason::MaxAttempts);
+/// assert_eq!(error.to_string(), "gave up after 3 attempts because the attempt limit was reached: unavailable");
 /// ```
 #[derive(Debug)]
 #[non_exhaustive]
@@ -474,6 +513,27 @@ impl<E> RetryError<E> {
 	/// Return the operation's error, discarding the other details.
 	pub fn into_inner(self) -> E {
 		self.error
+	}
+}
+
+impl<E: fmt::Display> fmt::Display for RetryError<E> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let attempts = if self.attempts == 1 {
+			"attempt"
+		} else {
+			"attempts"
+		};
+		write!(
+			f,
+			"gave up after {} {attempts} because {}: {}",
+			self.attempts, self.reason, self.error
+		)
+	}
+}
+
+impl<E: Error + 'static> Error for RetryError<E> {
+	fn source(&self) -> Option<&(dyn Error + 'static)> {
+		Some(&self.error)
 	}
 }
 
@@ -1397,6 +1457,36 @@ mod tests {
 		assert_eq!(
 			original.next_delay(&attempt, &mut Random::seeded(1)),
 			fresh.next_delay(&attempt, &mut Random::seeded(1))
+		);
+	}
+
+	#[test]
+	fn error_display_and_source() {
+		let e = quick()
+			.retry_blocking(|| Err::<(), _>(std::io::Error::other("failure")))
+			.run()
+			.unwrap_err();
+		assert_eq!(
+			e.to_string(),
+			"gave up after 3 attempts because the attempt limit was reached: failure"
+		);
+		assert_eq!(e.source().unwrap().to_string(), "failure");
+		let e = quick()
+			.retry_blocking(|| Err::<(), _>("no"))
+			.retry_while(|_| false)
+			.run()
+			.unwrap_err();
+		assert_eq!(
+			e.to_string(),
+			"gave up after 1 attempt because the error was not retryable: no"
+		);
+		assert_eq!(
+			StopReason::MaxElapsed.to_string(),
+			"the time limit was reached"
+		);
+		assert_eq!(
+			StopReason::BackoffStopped.to_string(),
+			"the backoff strategy stopped retrying"
 		);
 	}
 }
