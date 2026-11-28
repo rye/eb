@@ -21,7 +21,7 @@ Run the same command to update. `eb` requires Rust 1.88 or newer.
 ## Using the command-line tool
 
 ```text
-eb [-x <max>] [--] <command> [<argument>...]
+eb [<option>...] [--] <command> [<argument>...]
 ```
 
 `eb` runs `command` with its arguments. If the command exits with status 0, `eb` exits with status 0 too. If it exits
@@ -31,8 +31,13 @@ with any other status, `eb` waits and runs it again.
   exits with that attempt's exit status. `-x 0` exits successfully without running anything. Without `-x`, `eb` keeps
   retrying until the command succeeds or `eb` is interrupted, for example with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
-- **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. Everything after the
-  command's name is passed to it unchanged, so `eb make --help` shows `make`'s help, not `eb`'s.
+- **`-i <duration>`**, **`--slot-time <duration>`** sets the _slot_, the unit that `eb`'s waits are measured in,
+  instead of learning it from the command; see [Timing](#timing). A duration is a number and an optional unit, `ns`,
+  `us`, `ms`, `s`, `m` or `h`, such as `500ms`, `1.5s` or `1m`. A bare number is seconds, and `-i 0` never waits.
+
+- **`--`** ends `eb`'s own options. It is only needed when the command's name starts with `-`. All of `eb`'s options
+  go before the command: everything after the command's name is passed to it unchanged, so `eb make -i 5` passes
+  `-i 5` to `make`, and `eb make --help` shows `make`'s help, not `eb`'s.
 
 The command's standard input, output and error are those of `eb` itself.
 
@@ -63,8 +68,12 @@ failed attempts so far, called the _slot_, and after the `n`th failure waits a r
 
 The window stops growing after the tenth failure. A command that fails in 100 milliseconds therefore waits at most about
 1.7 minutes between attempts, while one that takes 10 seconds to fail can wait up to about 2.8 hours. `eb` suits
-commands that fail quickly; for slow ones, consider `-x`, or wrapping the command in a timeout, such as
+commands that fail quickly; for slow ones, consider `-x`, a fixed slot, or wrapping the command in a timeout, such as
 `eb -- timeout 5 some-command`.
+
+`-i` fixes the slot, so that the waits no longer depend on how long the command takes. With `-i 1s`, `eb` waits up to 1
+second after the first failure, up to 3 seconds after the second, and so on, until the window reaches 1023 seconds
+(about 17 minutes) at the tenth failure.
 
 The random choice spreads out retries from many machines, so that they do not all retry at the same moment. The scheme
 is adapted from the collision backoff in Ethernet (IEEE 802.3).
