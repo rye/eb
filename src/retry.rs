@@ -1,8 +1,9 @@
 //! Retry policies, retries and their results.
 //!
-//! The types you use directly are also re-exported at the crate root. The other types here, [`Hooks`],
-//! [`DefaultSleep`], [`BlockingSleep`] and [`AsyncSleep`], appear in the retry types and their methods' bounds, but you
-//! rarely need to name them.
+//! The [crate documentation](crate) introduces the pieces; this module states exactly how they behave. The types you
+//! use directly are also re-exported at the crate root. The other types here, [`Hooks`], [`DefaultSleep`],
+//! [`BlockingSleep`] and [`AsyncSleep`], appear in the retry types and their methods' bounds, but you rarely need to
+//! name them.
 //!
 //! # Retries
 //!
@@ -18,6 +19,9 @@
 //! Each `run` takes the retry by value and returns `Result<T, RetryError<E>>`, so a retry can only run once. To retry
 //! the same operation again later, create another retry from the policy. In these docs, a _run_ is one call to `run`:
 //! the first attempt, any retries, and the waits between them.
+//!
+//! The word _retry_ also keeps its everyday meaning, an attempt after the first, as in the
+//! [`before_retry`](BlockingRetry::before_retry) hook.
 //!
 //! ## Configuring a retry
 //!
