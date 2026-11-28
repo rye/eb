@@ -1,4 +1,4 @@
-//! Backoff strategies: how long to wait between attempts.
+#![doc = include_str!("backoff.md")]
 
 use core::{fmt, time::Duration};
 use rand::{rngs::SmallRng, Rng, RngExt, SeedableRng};
@@ -239,8 +239,8 @@ enum Slot {
 /// How [`Exponential`] picks a delay inside its window.
 ///
 /// After failure `n`, the window is `W = slot * (2^k - 1)`, where `k = min(n, max_exponent)`. Both modes have the same
-/// mean, `W / 2`, so they spread retries out equally on average. They differ in shape: continuous jitter can choose any
-/// delay in the window, while discrete jitter chooses a whole number of slots.
+/// mean, `W / 2`, so they spread retries out equally on average. They differ in shape; see [Relation to IEEE
+/// 802.3](self#relation-to-ieee-8023).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Jitter {
 	/// Any delay in `[0, W)`, uniformly, rounded to the nearest nanosecond.
@@ -271,6 +271,9 @@ pub enum Jitter {
 /// - [`Exponential::adaptive`] measures it: the slot is the mean runtime of every failed attempt so far in the retry. A
 ///   command that fails after a minute then waits on the scale of minutes, while one that fails in a millisecond
 ///   retries quickly. The `eb` command-line tool works this way.
+///
+/// The [module documentation](self) gives the exact formula, a table of windows, advice on [choosing a
+/// slot](self#choosing-a-slot), and a comparison with other backoff schemes.
 ///
 /// # Configuration
 ///
@@ -378,7 +381,8 @@ impl Exponential {
 	/// makes every delay zero.
 	///
 	/// Values above 52 are treated as 52, the largest exponent for which `2^max - 1` is exact in an `f64`. Even then, a
-	/// window too large for [`Duration`] saturates at [`Duration::MAX`] instead of panicking.
+	/// window too large for [`Duration`] saturates instead of panicking; see [Numerical
+	/// behavior](self#numerical-behavior).
 	pub fn max_exponent(mut self, max: u32) -> Self {
 		self.max_exponent = max.min(52);
 		self
@@ -518,6 +522,8 @@ where
 /// attempt's [runtime](Attempt::runtime) from the inner strategy's delay, stopping at zero. An attempt that ran longer
 /// than the delay is followed immediately by the next one. When the inner strategy returns `None`, so does this
 /// adapter.
+///
+/// See [Between-starts scheduling](self#between-starts-scheduling) for how this changes the distribution of waits.
 #[derive(Clone, Debug)]
 pub struct BetweenStarts<B> {
 	inner: B,
