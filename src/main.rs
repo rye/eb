@@ -23,11 +23,10 @@ fn main() -> anyhow::Result<ExitCode> {
 		return Ok(ExitCode::SUCCESS);
 	}
 	let mut runner = CommandRunner::new(command);
-	// Retry until the command succeeds, unless `-x` says otherwise. The slot is the mean runtime of the failed attempts
-	// so far.
-	let mut policy = RetryPolicy::new()
-		.unlimited()
-		.backoff(Exponential::adaptive());
+	// Without `-i`, the slot is the mean runtime of the failed attempts so far.
+	let backoff = cli::argv::slot_time(&matches).map_or_else(Exponential::adaptive, Exponential::new);
+	// Retry until the command succeeds, unless `-x` says otherwise.
+	let mut policy = RetryPolicy::new().unlimited().backoff(backoff);
 	if let Some(max) = max.and_then(NonZeroU32::new) {
 		policy = policy.max_attempts(max);
 	}

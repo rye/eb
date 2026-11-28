@@ -2,7 +2,15 @@
 
 use assert_cmd::Command;
 
+/// `eb` with a zero slot, so that it never waits between attempts.
 fn eb() -> Command {
+	let mut command = eb_with_default_timing();
+	command.args(["-i", "0s"]);
+	command
+}
+
+/// `eb` with its real timing: a measured slot unless the test passes `-i`.
+fn eb_with_default_timing() -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_eb"));
 	command.env("NO_COLOR", "1").env("CLICOLOR", "0");
 	command.timeout(std::time::Duration::from_secs(10));
@@ -37,7 +45,7 @@ mod fixture;
 
 #[cfg(unix)]
 mod execution {
-	use super::{eb, fixture::Fixture};
+	use super::{eb, eb_with_default_timing, fixture::Fixture};
 	use predicates::str::contains;
 
 	#[test]
@@ -60,6 +68,54 @@ mod execution {
 			.success()
 			.stdout(contains("attempt 3\n"));
 		fixture.assert_count(3);
+	}
+
+	#[test]
+	fn measured_slots_retry() {
+		let fixture = Fixture::new("3");
+		fixture.command(eb_with_default_timing()).assert().success();
+		fixture.assert_count(3);
+	}
+
+	#[test]
+	fn fixed_slots_retry() {
+		for flag in ["-i", "--slot-time"] {
+			let fixture = Fixture::new("3");
+			let mut command = eb_with_default_timing();
+			command.args([flag, "1ms"]);
+			fixture.command(command).assert().success();
+			fixture.assert_count(3);
+		}
+	}
+
+	#[test]
+	fn documented_durations_are_accepted() {
+		for value in ["500ms", "2s", "1.5s", "1m", "2"] {
+			let fixture = Fixture::new("1");
+			let mut command = eb_with_default_timing();
+			command.args(["-i", value]);
+			fixture.command(command).assert().success();
+			fixture.assert_count(1);
+		}
+	}
+
+	#[test]
+	fn invalid_slot_times_do_not_start_the_child() {
+		for duration in [
+			"nonsense",
+			"-1s",
+			"999999999999999999999999999999999999999s",
+		] {
+			let fixture = Fixture::new("1");
+			let mut command = eb_with_default_timing();
+			command.args(["-i", duration]);
+			fixture
+				.command(command)
+				.assert()
+				.failure()
+				.stderr(contains("nonnegative duration"));
+			fixture.assert_count(0);
+		}
 	}
 
 	#[test]
@@ -121,7 +177,11 @@ mod execution {
 				"",
 				"-x",
 				"5",
+				"-i",
+				"5",
 				"--help",
+				"--slot-time",
+				"2s",
 				"--",
 				"'quoted'",
 				"λ",
@@ -130,6 +190,7 @@ mod execution {
 			.success()
 			.stdout(contains("attempt 1\n"));
 		fixture.assert_count(1);
-		fixture.assert_arguments("hello world\n\n-x\n5\n--help\n--\n'quoted'\nλ\n");
+		fixture
+			.assert_arguments("hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n--\n'quoted'\nλ\n");
 	}
 }

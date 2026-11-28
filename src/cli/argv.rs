@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::process::Command;
+use std::time::Duration;
 
 pub(crate) fn app() -> clap::Command {
 	use clap::{value_parser, Arg, Command};
@@ -16,6 +17,14 @@ pub(crate) fn app() -> clap::Command {
 				.help("limits the number of times command is executed"),
 		)
 		.arg(
+			Arg::new("slot-time")
+				.short('i')
+				.long("slot-time")
+				.value_name("duration")
+				.value_parser(parse_duration)
+				.help("uses a fixed slot, such as 500ms, 1.5s or 1m, instead of a measured one"),
+		)
+		.arg(
 			// Once the program is seen, every remaining token belongs to it.
 			Arg::new("command")
 				.num_args(1..)
@@ -30,6 +39,60 @@ pub(crate) fn command(arg_matches: &clap::ArgMatches) -> Option<Command> {
 	let mut command = Command::new(argv.next()?);
 	command.args(argv);
 	Some(command)
+}
+
+/// The fixed slot given with `-i`, if any. Without one, the slot is measured from the command's runtimes.
+pub(crate) fn slot_time(arg_matches: &clap::ArgMatches) -> Option<Duration> {
+	arg_matches.get_one::<Duration>("slot-time").copied()
+}
+
+/// Parses a duration such as `500ms`, `1.5s` or `1m`. A bare number is seconds.
+///
+/// The units are `ns`, `us`, `ms`, `s`, `m` and `h`. The number may have up to nine decimal places, but must come to a
+/// whole number of nanoseconds and fit in a [`Duration`]. The arithmetic is done in integers, so `0.1s` is exactly 100
+/// milliseconds rather than the nearest `f64`, and values too large for a `Duration` are rejected instead of rounded.
+fn parse_duration(input: &str) -> Result<Duration, String> {
+	let invalid = || {
+		"expected a nonnegative duration, such as 500ms, 1.5s or 1m; a bare number is seconds"
+			.to_owned()
+	};
+	let split = input
+		.find(|c: char| !c.is_ascii_digit() && c != '.')
+		.unwrap_or(input.len());
+	let (number, unit) = input.split_at(split);
+	let nanos: u128 = match unit {
+		"ns" => 1,
+		"us" => 1_000,
+		"ms" => 1_000_000,
+		"" | "s" => 1_000_000_000,
+		"m" => 60_000_000_000,
+		"h" => 3_600_000_000_000,
+		_ => return Err(invalid()),
+	};
+	let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+	if whole.is_empty() || fraction.len() > 9 || (number.contains('.') && fraction.is_empty()) {
+		return Err(invalid());
+	}
+	let scale = 10_u128.pow(u32::try_from(fraction.len()).map_err(|_| invalid())?);
+	let whole = whole.parse::<u128>().map_err(|_| invalid())?;
+	let fraction = if fraction.is_empty() {
+		0
+	} else {
+		fraction.parse::<u128>().map_err(|_| invalid())?
+	};
+	let value = whole
+		.checked_mul(scale)
+		.and_then(|v| v.checked_add(fraction))
+		.and_then(|v| v.checked_mul(nanos))
+		.ok_or_else(invalid)?;
+	if value % scale != 0 {
+		return Err(invalid());
+	}
+	let value = value / scale;
+	Ok(Duration::new(
+		u64::try_from(value / 1_000_000_000).map_err(|_| invalid())?,
+		u32::try_from(value % 1_000_000_000).map_err(|_| invalid())?,
+	))
 }
 
 pub(crate) fn max(arg_matches: &clap::ArgMatches) -> crate::Result<Option<u32>> {
@@ -82,6 +145,78 @@ mod max {
 				"invalid digit found in string".to_string()
 			))
 		);
+	}
+}
+
+#[cfg(test)]
+mod durations {
+	use super::parse_duration;
+	use std::time::Duration;
+
+	#[test]
+	fn valid() {
+		for (input, expected) in [
+			("500ms", Duration::from_millis(500)),
+			("2s", Duration::from_secs(2)),
+			("1.5s", Duration::from_millis(1500)),
+			("0.1s", Duration::from_millis(100)),
+			("1m", Duration::from_secs(60)),
+			("1h", Duration::from_secs(3600)),
+			("2", Duration::from_secs(2)),
+			("250us", Duration::from_micros(250)),
+			("7ns", Duration::from_nanos(7)),
+			("0s", Duration::ZERO),
+		] {
+			assert_eq!(parse_duration(input), Ok(expected), "{input}");
+		}
+	}
+
+	#[test]
+	fn invalid() {
+		for input in [
+			"",
+			"s",
+			"-1s",
+			"NaN",
+			"inf",
+			"1.2.3s",
+			"1fortnight",
+			"1 s",
+			"1.s",
+			".5s",
+			"0.1ns",
+			"1.0000000001s",
+			"18446744073709551616s",
+		] {
+			assert!(parse_duration(input).is_err(), "{input}");
+		}
+	}
+}
+
+#[cfg(test)]
+mod slot_time {
+	use super::{slot_time, t_matches_from};
+	use std::time::Duration;
+
+	#[test]
+	fn not_specified() {
+		assert_eq!(slot_time(&t_matches_from(&["eb", "cmd"])), None);
+	}
+
+	#[test]
+	fn short_and_long() {
+		for flag in ["-i", "--slot-time"] {
+			let matches = t_matches_from(&["eb", flag, "250ms", "cmd"]);
+			assert_eq!(slot_time(&matches), Some(Duration::from_millis(250)));
+		}
+	}
+
+	#[test]
+	fn after_the_command_belongs_to_the_command() {
+		let matches = t_matches_from(&["eb", "cmd", "-i", "5"]);
+		assert_eq!(slot_time(&matches), None);
+		let command = super::command(&matches).unwrap();
+		assert_eq!(command.get_args().collect::<Vec<_>>(), ["-i", "5"]);
 	}
 }
 
