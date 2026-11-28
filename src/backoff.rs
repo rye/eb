@@ -153,9 +153,10 @@ impl fmt::Debug for Random {
 ///
 /// # State
 ///
-/// A strategy may keep state between calls, for example to measure the operation. To start over for a new operation,
-/// clone a fresh strategy rather than reusing one that has seen failures. That only works if `Clone` makes an
-/// independent copy: a strategy that keeps its history behind an `Arc<Mutex<_>>` would share it across every clone.
+/// A strategy may keep state between calls; [`Exponential::adaptive`] does when it measures its slot. To start over for
+/// a new operation, clone a fresh strategy rather than reusing one that has seen failures. That only works if `Clone`
+/// makes an independent copy: a strategy that keeps its history behind an `Arc<Mutex<_>>` would share it across every
+/// clone.
 ///
 /// # Randomness
 ///
@@ -202,6 +203,13 @@ pub trait Backoff {
 	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration>;
 }
 
+// Where an `Exponential` gets its slot from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+	Fixed(Duration),
+	Adaptive,
+}
+
 /// How [`Exponential`] picks a delay inside its window.
 ///
 /// After failure `n`, the window is `W = slot * (2^k - 1)`, where `k = min(n, max_exponent)`. Both modes have the same
@@ -229,16 +237,26 @@ pub enum Jitter {
 /// third, and so on up to 1023 s (about 17 minutes) from the tenth failure onward. The average delay is half the
 /// window.
 ///
-/// The _slot_ is the unit of time the window is measured in. [`Exponential::new`] takes a fixed slot. Pick a duration
-/// on the scale of how long the failing resource usually takes to recover.
+/// The _slot_ is the unit of time the window is measured in. It comes from one of two places:
+///
+/// - [`Exponential::new`] uses a fixed slot. Pick a duration on the scale of how long the failing resource usually
+///   takes to recover.
+///
+/// - [`Exponential::adaptive`] measures it: the slot is the mean runtime of every failed attempt so far. A command
+///   that fails after a minute then waits on the scale of minutes, while one that fails in a millisecond retries
+///   quickly.
 ///
 /// # Configuration
 ///
 /// | Setting | Default | Builder |
 /// | --- | --- | --- |
-/// | Slot | fixed, one second | [`new`](Self::new) |
+/// | Slot | fixed, one second | [`new`](Self::new), [`adaptive`](Self::adaptive) |
+/// | Smallest slot | none | [`min_slot`](Self::min_slot) |
 /// | Jitter | [`Jitter::Continuous`] | [`jitter`](Self::jitter) |
 /// | Largest exponent | 10 | [`max_exponent`](Self::max_exponent) |
+///
+/// The exponent cap stops the window from growing, but the window is still proportional to the slot. With an
+/// [adaptive](Self::adaptive) slot that grows, the delay keeps growing too.
 ///
 /// This strategy never stops on its own. Pair it with a limit on the number of attempts or on the total time.
 ///
@@ -258,9 +276,12 @@ pub enum Jitter {
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct Exponential {
-	slot: Duration,
+	slot: Slot,
+	min_slot: Duration,
 	max_exponent: u32,
 	jitter: Jitter,
+	mean: f64,
+	samples: f64,
 }
 
 impl Default for Exponential {
@@ -271,15 +292,54 @@ impl Default for Exponential {
 }
 
 impl Exponential {
+	fn with_slot(slot: Slot) -> Self {
+		Self {
+			slot,
+			min_slot: Duration::ZERO,
+			max_exponent: 10,
+			jitter: Jitter::Continuous,
+			mean: 0.0,
+			samples: 0.0,
+		}
+	}
+
 	/// Create a strategy with a fixed `slot`, continuous jitter and a largest exponent of 10.
 	///
 	/// A zero slot makes every delay zero.
 	pub fn new(slot: Duration) -> Self {
-		Self {
-			slot,
-			max_exponent: 10,
-			jitter: Jitter::Continuous,
-		}
+		Self::with_slot(Slot::Fixed(slot))
+	}
+
+	/// Create a strategy whose slot is measured: the mean runtime of every failed attempt so far, including the one
+	/// that just failed.
+	///
+	/// Waits are not counted. The measurements live in the strategy, so start each new operation from a fresh clone.
+	/// Very fast failures make for a very small slot, and so very frequent retries; set [`min_slot`](Self::min_slot)
+	/// to prevent that.
+	///
+	/// ```
+	/// use eb::backoff::{Attempt, Backoff, Exponential, Random};
+	/// use core::time::Duration;
+	///
+	/// // Scale waits to the operation, but never use a slot shorter than 50 ms.
+	/// let mut strategy = Exponential::adaptive().min_slot(Duration::from_millis(50));
+	///
+	/// // A failure after 2 ms would make a 2 ms slot; the floor raises it to 50 ms.
+	/// let fast = Attempt::new(1, Duration::from_millis(2), Duration::from_millis(2));
+	/// assert!(strategy.next_delay(&fast, &mut Random::new()).unwrap() < Duration::from_millis(50));
+	/// ```
+	pub fn adaptive() -> Self {
+		Self::with_slot(Slot::Adaptive)
+	}
+
+	/// Never use a slot shorter than `min`.
+	///
+	/// This matters mostly for [adaptive](Self::adaptive) slots, which would otherwise shrink with fast failures. With
+	/// a fixed slot, the larger of the two is used. It bounds the slot, not the delay: with jitter, a delay can still
+	/// be anything from zero up to the window.
+	pub fn min_slot(mut self, min: Duration) -> Self {
+		self.min_slot = min;
+		self
 	}
 
 	/// Stop growing the window after `max` failures.
@@ -324,7 +384,15 @@ impl Backoff for Exponential {
 	// Both integer casts are exact because the exponent is clamped to 52.
 	#[allow(clippy::cast_precision_loss)]
 	fn next_delay(&mut self, failed: &Attempt, random: &mut Random) -> Option<Duration> {
-		let slot = self.slot.as_secs_f64();
+		let slot = match self.slot {
+			Slot::Fixed(slot) => slot.as_secs_f64(),
+			Slot::Adaptive => {
+				self.samples += 1.0;
+				self.mean += (failed.runtime.as_secs_f64() - self.mean) / self.samples;
+				self.mean
+			}
+		}
+		.max(self.min_slot.as_secs_f64());
 		let k = failed.number.min(self.max_exponent);
 		let slots = (1_u64 << k) - 1;
 		let multiplier = match self.jitter {
@@ -427,6 +495,27 @@ mod tests {
 			counts[usize::try_from(slots).unwrap()] += 1;
 		}
 		assert!(counts.into_iter().all(|count| (850..1150).contains(&count)));
+	}
+	#[test]
+	fn adaptive_average_and_floor() {
+		let mut random = Random::seeded(3);
+		let mut b = Exponential::adaptive().min_slot(Duration::from_secs(3));
+		for (n, runtime, expected_slot) in [(1, 2, 3.0), (2, 6, 4.0), (3, 1, 3.0)] {
+			let mut reference = random.clone();
+			let multiplier = reference.unit() * f64::from((1_u32 << n) - 1);
+			assert_eq!(
+				b.next_delay(&attempt(n, runtime), &mut random),
+				Some(Duration::from_secs_f64(expected_slot * multiplier))
+			);
+		}
+	}
+	#[test]
+	fn min_slot_raises_a_smaller_fixed_slot() {
+		let mut random = Random::seeded(9);
+		let mut reference = random.clone();
+		let mut b = Exponential::new(Duration::from_secs(1)).min_slot(Duration::from_secs(4));
+		let expected = Duration::from_secs_f64(reference.unit() * 4.0);
+		assert_eq!(b.next_delay(&attempt(1, 0), &mut random), Some(expected));
 	}
 	#[test]
 	fn attempt_zero_has_an_empty_window() {
