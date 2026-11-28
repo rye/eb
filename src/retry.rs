@@ -1875,7 +1875,7 @@ mod tests {
 			if number < 3 {
 				expected.extend([
 					"predicate".into(),
-					format!("after_attempt {number} Err Retry"),
+					format!("after_attempt {number} Err Retry {{ delay: 0ns }}"),
 					format!("before_wait {number}"),
 					"sleep".into(),
 					format!("before_retry {} after {number}", number + 1),
@@ -1900,13 +1900,8 @@ mod tests {
 				})
 				.after_attempt(|result, attempt, decision| {
 					let result = if result.is_ok() { "Ok" } else { "Err" };
-					let decision = match decision {
-						Decision::Succeeded => "Succeeded",
-						Decision::Retry { .. } => "Retry",
-						_ => "Stop",
-					};
 					$events.borrow_mut().push(format!(
-						"after_attempt {} {result} {decision}",
+						"after_attempt {} {result} {decision:?}",
 						attempt.number
 					));
 				})
@@ -2018,33 +2013,30 @@ mod tests {
 
 	#[test]
 	fn success_runs_no_wait_hooks() {
-		let waits = Cell::new(0);
-		let mut seen = Vec::new();
-		let value = quick()
-			.retry_blocking(|| Ok::<_, ()>(42))
-			.after_attempt(|result, attempt, decision| {
-				seen.push((result.ok().copied(), attempt.number, decision));
-			})
-			.before_wait(|(), _, _| waits.set(waits.get() + 1))
-			.sleep_with(|_| waits.set(waits.get() + 1))
-			.run();
+		// The same hooks as in hooks_fire_in_order_for_every_runner, so a wait, a sleep or a retry would be recorded.
+		let events = RefCell::new(Vec::new());
+		let value = record_hooks!(quick().retry_blocking(|| Ok::<u32, u32>(42)), events).run();
 		assert_eq!(value.unwrap(), 42);
-		assert_eq!(seen, [(Some(42), 1, Decision::Succeeded)]);
-		assert_eq!(waits.get(), 0);
+		assert_eq!(
+			*events.borrow(),
+			["before_attempt 1", "after_attempt 1 Ok Succeeded"]
+		);
 	}
 
 	#[test]
 	fn time_limit_rejects_wait_and_includes_runtime() {
-		let mut sleeps = Vec::new();
+		// The one-second wait would overrun the limit, so `eb` stops instead of starting it.
+		let mut decisions = Vec::new();
 		let e = RetryPolicy::new()
 			.constant_wait(Duration::from_secs(1))
 			.max_elapsed(Duration::from_millis(1))
 			.retry_blocking(|| Err::<(), _>("last"))
-			.sleep_with(|d| sleeps.push(d))
+			.after_attempt(|_, _, decision| decisions.push(decision))
 			.run()
 			.unwrap_err();
 		assert_eq!(e.reason, StopReason::MaxElapsed);
-		assert_eq!(sleeps, []);
+		assert_eq!(decisions, [Decision::Stop(StopReason::MaxElapsed)]);
+		assert!(e.elapsed < Duration::from_secs(1));
 		let e = quick()
 			.max_elapsed(Duration::from_millis(1))
 			.retry_blocking(|| {
@@ -2090,6 +2082,11 @@ mod tests {
 		}
 	}
 
+	// A hook that counts its calls, for checking that a hook is never called.
+	fn count_calls<E>(count: &mut u32) -> impl FnMut(&E, u32) + '_ {
+		move |_, _| *count += 1
+	}
+
 	#[test]
 	fn time_limit_rechecked_after_slow_hooks_and_sleep() {
 		for slow in [Slow::AfterAttempt, Slow::BeforeWait, Slow::Sleep] {
@@ -2098,15 +2095,11 @@ mod tests {
 				.max_elapsed(Duration::from_millis(10))
 				.retry_blocking(|| {
 					calls += 1;
-					if calls == 1 {
-						Err("retained")
-					} else {
-						Ok(42)
-					}
+					Err::<(), _>("retained")
 				})
 				.after_attempt(|_, _, _| pause(slow == Slow::AfterAttempt))
 				.before_wait(|_, _, _| pause(slow == Slow::BeforeWait))
-				.before_retry(|_, _| retries += 1)
+				.before_retry(count_calls(&mut retries))
 				.sleep_with(|_| {
 					sleeps += 1;
 					pause(slow == Slow::Sleep);
@@ -2122,18 +2115,15 @@ mod tests {
 						.max_elapsed(Duration::from_millis(10))
 						.retry_async(|| {
 							calls += 1;
-							ready(if calls == 1 { Err("retained") } else { Ok(42) })
+							ready(Err::<(), _>("retained"))
 						})
 						.after_attempt(|_, _, _| pause(slow == Slow::AfterAttempt))
 						.before_wait(|_, _, _| pause(slow == Slow::BeforeWait))
-						.before_retry(|_, _| retries += 1)
+						.before_retry(count_calls(&mut retries))
 						.sleep_with(|_| {
 							sleeps += 1;
-							tokio::time::sleep(Duration::from_millis(if slow == Slow::Sleep {
-								30
-							} else {
-								0
-							}))
+							// Only the slow-sleep case gets this far.
+							tokio::time::sleep(Duration::from_millis(30))
 						})
 						.run(),
 				)
@@ -2147,22 +2137,15 @@ mod tests {
 						.max_elapsed(Duration::from_millis(10))
 						.retry_async_borrowing(async || {
 							calls += 1;
-							if calls == 1 {
-								Err("retained")
-							} else {
-								Ok(42)
-							}
+							Err::<(), _>("retained")
 						})
 						.after_attempt(|_, _, _| pause(slow == Slow::AfterAttempt))
 						.before_wait(|_, _, _| pause(slow == Slow::BeforeWait))
-						.before_retry(|_, _| retries += 1)
+						.before_retry(count_calls(&mut retries))
 						.sleep_with(|_| {
 							sleeps += 1;
-							tokio::time::sleep(Duration::from_millis(if slow == Slow::Sleep {
-								30
-							} else {
-								0
-							}))
+							// Only the slow-sleep case gets this far.
+							tokio::time::sleep(Duration::from_millis(30))
 						})
 						.run(),
 				)
@@ -2217,13 +2200,15 @@ mod tests {
 			start: Instant::now(),
 			number: u32::MAX,
 		};
-		let Next::Done(Err(error)) = retry.core.finish(&state, Instant::now(), Err(())) else {
-			panic!("expected the retry to stop");
-		};
-		assert_eq!(
-			(error.reason, error.attempts),
-			(StopReason::MaxAttempts, u32::MAX)
-		);
+		let next = retry.core.finish(&state, Instant::now(), Err(()));
+		assert!(matches!(
+			next,
+			Next::Done(Err(RetryError {
+				reason: StopReason::MaxAttempts,
+				attempts: u32::MAX,
+				..
+			}))
+		));
 	}
 
 	#[test]
