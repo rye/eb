@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<ExitCode> {
 	if max == Some(0) {
 		return Ok(ExitCode::SUCCESS);
 	}
+	let stop_on = cli::argv::stop_on(&matches);
 	let mut runner = CommandRunner::new(command);
 	// Without `-i`, the slot is the mean runtime of the failed attempts so far.
 	let backoff = cli::argv::slot_time(&matches)
@@ -42,8 +43,11 @@ fn main() -> anyhow::Result<ExitCode> {
 			Outcome::Complete(_) => Ok(()),
 			outcome => Err(outcome),
 		})
-		// Signals are fatal; only ordinary non-zero exits are retried.
-		.retry_while(|outcome| matches!(outcome, Outcome::Retry(_)))
+		// Signals are fatal; only ordinary non-zero exits are retried, and not those listed with `--stop-on`.
+		.retry_while(|outcome| match outcome {
+			Outcome::Retry(status) => !status.code().is_some_and(|code| stop_on.contains(&code)),
+			_ => false,
+		})
 		// Only retryable outcomes reach this hook, so `outcome` is always an exit status.
 		.before_wait(|outcome, _, delay| info!("Child failed ({outcome}); retrying after {delay:?}"))
 		.run();

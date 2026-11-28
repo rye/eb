@@ -176,6 +176,41 @@ mod execution {
 	}
 
 	#[test]
+	fn stop_codes_are_repeatable_and_comma_separated() {
+		for flags in [
+			vec!["--stop-on", "7"],
+			vec!["--stop-on", "1,7"],
+			vec!["--stop-on", "1", "--stop-on", "7"],
+		] {
+			let fixture = Fixture::new("never");
+			let mut command = eb();
+			command.args(flags);
+			fixture.command(command).assert().code(7).stderr("");
+			fixture.assert_count(1);
+		}
+	}
+
+	#[test]
+	fn unlisted_codes_retry_and_success_still_stops() {
+		let fixture = Fixture::new("3");
+		let mut command = eb();
+		command.args(["--stop-on", "0,7"]);
+		fixture.command(command).assert().success();
+		fixture.assert_count(3);
+	}
+
+	#[test]
+	fn invalid_stop_codes_do_not_start_the_child() {
+		for code in ["-1", "text", "2147483648", "1,,7"] {
+			let fixture = Fixture::new("1");
+			let mut command = eb();
+			command.args(["--stop-on", code]);
+			fixture.command(command).assert().failure();
+			fixture.assert_count(0);
+		}
+	}
+
+	#[test]
 	fn invalid_limit_does_not_run_the_child() {
 		let fixture = Fixture::new("1");
 		let mut command = eb();
@@ -192,8 +227,11 @@ mod execution {
 	#[test]
 	fn signal_termination_is_fatal_without_retry() {
 		let fixture = Fixture::new("signal");
+		let mut command = eb();
+		// A stop code list does not change how signals are handled.
+		command.args(["--stop-on", "7"]);
 		fixture
-			.command(eb())
+			.command(command)
 			.assert()
 			.code(1)
 			.stdout(contains("attempt 1\n"))
@@ -218,6 +256,8 @@ mod execution {
 				"2s",
 				"--sync-slots",
 				"--discrete",
+				"--stop-on",
+				"7",
 				"--",
 				"'quoted'",
 				"λ",
@@ -227,7 +267,8 @@ mod execution {
 			.stdout(contains("attempt 1\n"));
 		fixture.assert_count(1);
 		fixture.assert_arguments(
-			"hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n--sync-slots\n--discrete\n--\n'quoted'\nλ\n",
+			"hello world\n\n-x\n5\n-i\n5\n--help\n--slot-time\n2s\n\
+			 --sync-slots\n--discrete\n--stop-on\n7\n--\n'quoted'\nλ\n",
 		);
 	}
 }

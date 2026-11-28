@@ -12,9 +12,9 @@ short.
 
 The tests cover no command, version text, immediate success, two failures before success, retry exhaustion, a zero
 limit, invalid limits, measured and fixed slots, valid and invalid `-i` durations, synchronized slots, discrete jitter,
-fatal signals, and verbatim child arguments. Invocation counts and captured child output establish execution behavior;
-logger messages are deliberately not asserted. Exhausting `-x 2` returns the last child exit code without printing an
-error, and `-x 0` succeeds without starting the child.
+stop-code lists, fatal signals, and verbatim child arguments. Invocation counts and captured child output establish
+execution behavior; logger messages are deliberately not asserted. Exhausting `-x 2` returns the last child exit code
+without printing an error, and `-x 0` succeeds without starting the child.
 
 `snapshots/no-command.stderr` and `snapshots/version.stdout` are plain text snapshots, compared with assert_cmd. To
 update one after an intentional wording change, run `cargo test --test cli`, inspect the actual output in the assertion

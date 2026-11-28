@@ -40,6 +40,15 @@ pub(crate) fn app() -> clap::Command {
 				),
 		)
 		.arg(
+			Arg::new("stop-on")
+				.long("stop-on")
+				.value_name("code")
+				.value_delimiter(',')
+				.action(clap::ArgAction::Append)
+				.value_parser(value_parser!(i32).range(0..))
+				.help("stops retrying on this exit status (repeatable or comma-separated)"),
+		)
+		.arg(
 			// Once the program is seen, every remaining token belongs to it.
 			Arg::new("command")
 				.num_args(1..)
@@ -73,6 +82,16 @@ pub(crate) fn jitter(arg_matches: &clap::ArgMatches) -> Jitter {
 	} else {
 		Jitter::Continuous
 	}
+}
+
+/// The exit statuses given with `--stop-on`, in the order given. A command that exits with one of them is not retried.
+pub(crate) fn stop_on(arg_matches: &clap::ArgMatches) -> Vec<i32> {
+	arg_matches
+		.get_many::<i32>("stop-on")
+		.into_iter()
+		.flatten()
+		.copied()
+		.collect()
 }
 
 /// Parses a duration such as `500ms`, `1.5s` or `1m`. A bare number is seconds.
@@ -285,6 +304,42 @@ mod jitter {
 			jitter(&t_matches_from(&["eb", "cmd", "--discrete"])),
 			Jitter::Continuous
 		);
+	}
+}
+
+#[cfg(test)]
+mod stop_on {
+	use super::{app, stop_on, t_matches_from};
+
+	#[test]
+	fn none_by_default() {
+		assert_eq!(stop_on(&t_matches_from(&["eb", "cmd"])), Vec::<i32>::new());
+	}
+
+	#[test]
+	fn repeated_and_comma_separated() {
+		let matches = t_matches_from(&["eb", "--stop-on", "2,7", "--stop-on", "126", "cmd"]);
+		assert_eq!(stop_on(&matches), [2, 7, 126]);
+	}
+
+	#[test]
+	fn after_the_command_belongs_to_the_command() {
+		let matches = t_matches_from(&["eb", "cmd", "--stop-on", "7"]);
+		assert_eq!(stop_on(&matches), Vec::<i32>::new());
+	}
+
+	#[test]
+	fn invalid_codes_are_usage_errors() {
+		for code in ["-1", "text", "2147483648", "1,,7", ""] {
+			let error = app()
+				.try_get_matches_from(["eb", "--stop-on", code, "cmd"])
+				.unwrap_err();
+			assert_eq!(
+				error.kind(),
+				clap::error::ErrorKind::ValueValidation,
+				"{code}"
+			);
+		}
 	}
 }
 
