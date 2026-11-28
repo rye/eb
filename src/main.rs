@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<ExitCode> {
 	let matches = cli::argv::app().get_matches();
 	let command: Command = cli::argv::command(&matches).ok_or(Error::NoCommandGiven)?;
 	let max = cli::argv::max(&matches)?;
-	// `-x 0` means zero attempts: succeed without starting the command.
+	// `-x 0` succeeds without starting the command, as the README documents.
 	if max == Some(0) {
 		return Ok(ExitCode::SUCCESS);
 	}
